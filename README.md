@@ -119,6 +119,8 @@ python3 app.py --zone A --rgb 66CCFF --effect solid --dry-run --json
 
 常用可选参数包括 `--transport auto|usb|wifi|ble`、`--frequency`、`--power`、`--effect solid|slow|medium|fast`、`--json` 与 `--dry-run`。完整参数可用 `python3 app.py --help` 查看。
 
+`--zone` 支持逗号分隔或多次指定，例如 `--zone A,B --zone C`。`--zone all` 按所选协议展开，默认的 `protocol_d8` 支持 A–I，`protocol_00` 支持 A–P。空分区（如 `A,`）或超出协议范围的分区会在连接设备前返回退出码 2，使用 `--json` 时错误码为 `usage`。
+
 ### 测试
 
 ```bash

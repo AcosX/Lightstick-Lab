@@ -60,9 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="A[,B]|all",
-        help="D8 zone A-I; repeat or separate zones with commas",
+        help="分区由所选协议决定（D8 为 A-I，00 为 A-P）。可重复指定或用逗号分隔，all 选择全部分区",
     )
-    parser.add_argument("--protocol", default="protocol_d8", help="Protocol plugin ID")
+    parser.add_argument("--protocol", default="protocol_d8", help="协议插件 ID，内置 protocol_d8（默认）和 protocol_00")
     parser.add_argument("--rgb", required=True, metavar="RRGGBB", help="six-digit RGB colour")
     parser.add_argument("--effect", choices=('solid','slow','medium','fast','off','fade_in','fade_out','hold'), default="solid")
     parser.add_argument("--transport", choices=("auto", "usb", "wifi", "ble"), default="auto")
@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_zones(values: Sequence[str]) -> tuple[str, ...]:
+def _expand_zones(values: Sequence[str], all_zones: Sequence[str]) -> tuple[str, ...]:
     selected: set[str] = set()
     for value in values:
         for part in str(value).split(","):
@@ -93,13 +93,20 @@ def parse_zones(values: Sequence[str]) -> tuple[str, ...]:
             if not zone:
                 raise CliUsageError("--zone 不能包含空值")
             if zone == "ALL":
-                selected.update(D8_ZONES)
-            elif zone in D8_ZONES:
-                selected.add(zone)
+                selected.update(all_zones)
             else:
-                raise CliUsageError(f"D8 仅支持组别 A-I，不支持: {zone}")
+                selected.add(zone)
     if not selected:
         raise CliUsageError("至少需要一个 --zone")
+    return tuple(sorted(selected))
+
+
+def parse_zones(values: Sequence[str]) -> tuple[str, ...]:
+    """保留旧版 D8 调用接口的分区范围和顺序。"""
+    selected = _expand_zones(values, D8_ZONES)
+    for zone in selected:
+        if zone not in D8_ZONES:
+            raise CliUsageError(f"D8 仅支持组别 A-I，不支持: {zone}")
     return tuple(zone for zone in D8_ZONES if zone in selected)
 
 
@@ -184,19 +191,15 @@ def execute(
         raise CliUsageError('Unknown protocol: ' + args.protocol)
     rgb_text, rgb = parse_rgb(args.rgb)
     validate_radio_args(args.frequency_hz, args.power_dbm)
-    zones = set()
-    for item in args.zone:
-        for zone in item.split(','):
-            zone = zone.strip().upper()
-            zones.update(engine.protocol.capabilities.zones if zone == 'ALL' else (zone,))
-    update = LogicalUpdate(tuple(sorted(zones)), rgb, args.effect)
+    zones = _expand_zones(args.zone, engine.protocol.capabilities.zones)
+    update = LogicalUpdate(zones, rgb, args.effect)
     radio = RadioSettings(args.frequency_hz, args.power_dbm)
     try:
         plan = engine.preview(update, radio)
     except ValueError as exc:
         raise CliUsageError(str(exc)) from exc
     output = {'ok': True, 'protocol': engine.protocol.id, 'family': engine.protocol.display_name.split()[0],
-              'zones': sorted(zones), 'rgb': rgb_text, 'effect': args.effect,
+              'zones': list(zones), 'rgb': rgb_text, 'effect': args.effect,
               'frequency_hz': args.frequency_hz, 'power_dbm': args.power_dbm, 'target_ack': False}
     if args.dry_run:
         output.update(dry_run=True, frames_hex=[hex_bytes(frame) for frame in plan.frames],
