@@ -32,6 +32,19 @@ class ClientRecordingError(RuntimeError):
     pass
 
 
+def _block_number(result: dict[str, Any], key: str, alias: str, default: int) -> int:
+    value = _first(result, key, alias, default=default)
+    # 兼容以十进制字符串传输的计数，不能把小数截断成合法序号。
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    raise ClientRecordingError(f"record block {key} 无效")
+
+
 class ClientRecording:
     def __init__(self, transport: BaseTransport, output_path: Path, name: str, max_records: int = 512) -> None:
         self.transport = transport
@@ -125,7 +138,7 @@ class ClientRecording:
             if not isinstance(result, dict):
                 raise ClientRecordingError("READ_CLIENT_RECORDING 返回格式无效")
             self.last_status = result
-            data, sequence_end = self._validate_discard_block(result, session_id)
+            data, sequence_end = self._validate_block(result, session_id)
             self.ack_sequence = sequence_end
             active = bool(result.get("active", False))
             end_of_stream = bool(_first(result, "end_of_stream", "endOfStream", default=False))
@@ -139,27 +152,19 @@ class ClientRecording:
             if not data:
                 time.sleep(min(0.05, remaining))
 
-    def _validate_discard_block(self, result: dict[str, Any], session_id: str) -> tuple[bytes, int]:
+    def _validate_block(self, result: dict[str, Any], session_id: str) -> tuple[bytes, int]:
         response_session = _first(result, "session_id", "sessionId")
         if response_session is not None and str(response_session) != session_id:
             raise ClientRecordingError("READ_CLIENT_RECORDING session_id 不匹配")
         data = self._decode_block(result)
-        record_count_raw = _first(result, "record_count", "recordCount")
-        if record_count_raw is None:
-            record_count = len(data) // LSR1_RECORD_BYTES
-        else:
-            try:
-                record_count = int(record_count_raw)
-            except (TypeError, ValueError) as exc:
-                raise ClientRecordingError("record_count 无效") from exc
-        if record_count < 0 or len(data) != record_count * LSR1_RECORD_BYTES:
+        if _block_number(result, "record_size_bytes", "recordSizeBytes", LSR1_RECORD_BYTES) != LSR1_RECORD_BYTES:
+            raise ClientRecordingError("record block record_size_bytes 必须为 16")
+        record_count = _block_number(result, "record_count", "recordCount", len(data) // LSR1_RECORD_BYTES)
+        if len(data) != record_count * LSR1_RECORD_BYTES:
             raise ClientRecordingError("record block record_count 与数据长度不匹配")
 
-        try:
-            sequence_start = int(_first(result, "sequence_start", "sequenceStart", default=self.ack_sequence))
-            sequence_end = int(_first(result, "sequence_end", "sequenceEnd", default=self.ack_sequence))
-        except (TypeError, ValueError) as exc:
-            raise ClientRecordingError("record block sequence 无效") from exc
+        sequence_start = _block_number(result, "sequence_start", "sequenceStart", self.ack_sequence)
+        sequence_end = _block_number(result, "sequence_end", "sequenceEnd", self.ack_sequence)
         if sequence_start != self.ack_sequence:
             raise ClientRecordingError(
                 f"record block sequence_start 不连续: {sequence_start} != {self.ack_sequence}"
@@ -168,12 +173,12 @@ class ClientRecording:
             raise ClientRecordingError("record block sequence_end 与 record_count 不匹配")
 
         expected_offset = LSR1_HEADER_BYTES + self.ack_sequence * LSR1_RECORD_BYTES
-        offset = _first(result, "offset_bytes", "offsetBytes")
-        if offset is not None and int(offset) != expected_offset:
+        offset = _block_number(result, "offset_bytes", "offsetBytes", expected_offset)
+        if offset != expected_offset:
             raise ClientRecordingError(f"record offset 不连续: {offset} != {expected_offset}")
-        next_offset = _first(result, "next_offset_bytes", "nextOffsetBytes")
         expected_next_offset = LSR1_HEADER_BYTES + sequence_end * LSR1_RECORD_BYTES
-        if next_offset is not None and int(next_offset) != expected_next_offset:
+        next_offset = _block_number(result, "next_offset_bytes", "nextOffsetBytes", expected_next_offset)
+        if next_offset != expected_next_offset:
             raise ClientRecordingError(
                 f"record next_offset_bytes 不匹配: {next_offset} != {expected_next_offset}"
             )
@@ -243,7 +248,6 @@ class ClientRecording:
     def drain(self, report: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         if not self.session_id:
             raise ClientRecordingError("没有活动的 recording session")
-        total_records = 0
         while True:
             result = self.transport.request(
                 "READ_CLIENT_RECORDING",
@@ -253,26 +257,19 @@ class ClientRecording:
             if not isinstance(result, dict):
                 raise ClientRecordingError("READ_CLIENT_RECORDING 返回格式无效")
             self.last_status = result
-            data = self._decode_block(result)
-            sequence_end = int(_first(result, "sequence_end", "sequenceEnd", default=self.ack_sequence) or self.ack_sequence)
-            self._verify_offsets(result, len(data))
+            data, sequence_end = self._validate_block(result, self.session_id)
             if data:
-                if sequence_end <= self.ack_sequence:
-                    raise ClientRecordingError("record block sequence_end 没有前进")
                 self._append_durable(data)
-                total_records += len(data) // LSR1_RECORD_BYTES
                 self.ack_sequence = sequence_end
-            elif sequence_end > self.ack_sequence:
-                # An empty block must not advance an acknowledgement without bytes.
-                raise ClientRecordingError("设备返回了无数据但 sequence_end 前进的块")
-            if report:
-                report({"records": total_records, "bytes": self.bytes_written, "active": bool(result.get("active")), "eos": bool(_first(result, "end_of_stream", "endOfStream", default=False))})
             active = bool(result.get("active", False))
             end_of_stream = bool(_first(result, "end_of_stream", "endOfStream", default=False))
-            if not active and end_of_stream:
+            if report:
+                report({"records": self.ack_sequence, "bytes": self.bytes_written, "active": active, "eos": end_of_stream})
+            # 含数据的最后一块仍需在下次读取时确认，不能提前替换目标文件。
+            if not data and not active and end_of_stream:
                 self._finalize()
                 self.session_id = None
-                return {"records": total_records, "bytes": self.bytes_written, "path": str(self.output_path), "last": result}
+                return {"records": self.ack_sequence, "bytes": self.bytes_written, "path": str(self.output_path), "last": result}
             if not data:
                 time.sleep(0.05)
 
@@ -297,18 +294,17 @@ class ClientRecording:
             raise ClientRecordingError("record block 不是 16-byte LSR1 record 的整数倍")
         return data
 
-    def _verify_offsets(self, result: dict[str, Any], data_length: int) -> None:
-        offset = _first(result, "offset_bytes", "offsetBytes")
-        next_offset = _first(result, "next_offset_bytes", "nextOffsetBytes")
-        if offset is not None and int(offset) != self.bytes_written:
-            raise ClientRecordingError(f"record offset 不连续: {offset} != {self.bytes_written}")
-        if next_offset is not None and int(next_offset) != self.bytes_written + data_length:
-            raise ClientRecordingError("record next_offset_bytes 不匹配")
-
     def _append_durable(self, data: bytes) -> None:
         if self._temp_path is None:
             raise ClientRecordingError("recording 临时文件尚未建立")
-        with self._temp_path.open("ab") as handle:
+        with self._temp_path.open("r+b") as handle:
+            # 上次写入可能在 flush 或 fsync 时失败。重读同一块时只覆盖未确认的尾部。
+            size = handle.seek(0, os.SEEK_END)
+            if size < self.bytes_written:
+                raise ClientRecordingError("录制临时文件缺少已确认的数据")
+            if size > self.bytes_written:
+                handle.seek(self.bytes_written)
+                handle.truncate()
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -352,6 +348,8 @@ class ClientRecording:
         if self.bytes_written < LSR1_HEADER_BYTES or (self.bytes_written - LSR1_HEADER_BYTES) % LSR1_RECORD_BYTES:
             raise ClientRecordingError("LSR1 文件长度不符合 header + record 对齐")
         with self._temp_path.open("r+b") as handle:
+            if handle.seek(0, os.SEEK_END) != self.bytes_written:
+                raise ClientRecordingError("录制临时文件长度与已确认的数据不匹配")
             os.fsync(handle.fileno())
         os.replace(self._temp_path, self.output_path)
         self._temp_path = None

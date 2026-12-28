@@ -92,6 +92,91 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual([args["ack_sequence"] for args in reads], [0, 1])
             self.assertEqual(reads[0]["max_records"], 512)
 
+    def test_invalid_block_never_advances_or_replaces_destination(self) -> None:
+        for invalid in (
+            {"session_id": "other"},
+            {"sequence_start": 1},
+            {"sequence_end": 2},
+            {"record_count": 2},
+            {"record_count": 1.5},
+            {"record_size_bytes": 8},
+            {"offset_bytes": 41},
+            {"next_offset_bytes": 57},
+            {"data_crc32": 0},
+        ):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "capture.lsr"
+                path.write_bytes(b"keep me")
+                transport = RecordingTransport()
+                recording = ClientRecording(transport, path, "capture")
+                recording.start()
+                block = transport.request("READ_CLIENT_RECORDING", {"ack_sequence": 0})
+                with patch.object(transport, "request", side_effect=[{**block, **invalid}]):
+                    with self.assertRaises(ClientRecordingError):
+                        recording.drain()
+                self.assertEqual(recording.ack_sequence, 0)
+                self.assertEqual(recording._temp_path.read_bytes(), valid_header())
+                self.assertEqual(path.read_bytes(), b"keep me")
+                recording.drain()
+                self.assertEqual(path.read_bytes(), valid_header() + transport.block)
+
+    def test_data_with_eos_still_requires_final_acknowledgement(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.lsr"
+            transport = RecordingTransport()
+            recording = ClientRecording(transport, path, "capture")
+            recording.start()
+            block = transport.request("READ_CLIENT_RECORDING", {"ack_sequence": 0})
+            block["end_of_stream"] = True
+            with patch.object(transport, "request", side_effect=[block, OSError("lost reply")]) as read:
+                with self.assertRaisesRegex(OSError, "lost reply"):
+                    recording.drain()
+                self.assertEqual(read.call_args.args[1]["ack_sequence"], 1)
+            self.assertFalse(path.exists())
+            self.assertEqual(recording.drain()["records"], 1)
+            self.assertEqual(path.read_bytes(), valid_header() + transport.block)
+
+    def test_retry_after_fsync_failure_does_not_duplicate_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.lsr"
+            transport = RecordingTransport()
+            recording = ClientRecording(transport, path, "capture")
+            recording.start()
+            with patch("lightstick_demo.recording.os.fsync", side_effect=OSError("sync failed")):
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    recording.drain()
+            self.assertEqual(recording.ack_sequence, 0)
+            self.assertFalse(path.exists())
+            result = recording.drain()
+            self.assertEqual(result["bytes"], 56)
+            self.assertEqual(path.read_bytes(), valid_header() + transport.block)
+            reads = [args["ack_sequence"] for cmd, args, _ in transport.requests if cmd == "READ_CLIENT_RECORDING"]
+            self.assertEqual(reads, [0, 0, 1])
+
+    def test_recovery_keeps_confirmed_prefix_and_cumulative_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.lsr"
+            transport = RecordingTransport()
+            recording = ClientRecording(transport, path, "capture")
+            recording.start()
+            first = transport.request("READ_CLIENT_RECORDING", {"ack_sequence": 0})
+            second = {
+                "sessionId": "client-test", "sequenceStart": 1, "sequenceEnd": "3",
+                "recordCount": 2, "offsetBytes": 56, "nextOffsetBytes": 88,
+                "dataBase64": base64.b64encode(b"x" * 32).decode("ascii"),
+            }
+            eos = {"sequence_start": 3, "sequence_end": 3, "active": False, "end_of_stream": True}
+            progress = []
+            with patch.object(transport, "request", side_effect=[first, {**second, "sequenceStart": 0}, second, eos]):
+                with self.assertRaisesRegex(ClientRecordingError, "sequence_start"):
+                    recording.drain(progress.append)
+                self.assertEqual(recording.ack_sequence, 1)
+                self.assertEqual(recording._temp_path.read_bytes(), valid_header() + transport.block)
+                result = recording.drain(progress.append)
+            self.assertEqual([event["records"] for event in progress], [1, 3, 3])
+            self.assertEqual(result["records"], 3)
+            self.assertEqual(path.read_bytes(), valid_header() + transport.block + b"x" * 32)
+
     def test_header_must_be_full_lsr1_header(self) -> None:
         class BadHeaderTransport(RecordingTransport):
             def request(self, command, args=None, timeout=8.0):
