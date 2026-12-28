@@ -27,6 +27,16 @@ class StateError(RuntimeError):
     """Persistent state could not be locked, loaded, or saved."""
 
 
+def _state_version(state: dict[str, Any]) -> int:
+    # 早期文件没有版本号，沿用 v1 迁移路径。显式版本无效时不能猜测其格式。
+    version = state.get("version", 1)
+    if type(version) is not int or version < 1:
+        raise StateError("状态文件的 version 必须是正整数")
+    if version > STATE_VERSION:
+        raise StateError(f"状态文件版本 {version} 高于当前支持的版本 {STATE_VERSION}，请使用兼容的客户端")
+    return version
+
+
 def default_state_dir() -> Path:
     """Return a per-user state directory appropriate for the host platform."""
 
@@ -145,9 +155,10 @@ class StateStore:
             if not isinstance(connection, dict):
                 raise StateError("connection 状态格式无效")
             state["connection"] = dict(connection)
+        version = _state_version(raw)
         state.update(raw)
         state['version'] = STATE_VERSION
-        if raw.get('version', 1) < 2:
+        if version == 1:
             state['protocol_states'] = raw.get('protocol_states', {})
         self._migrate_plugins(state)
         return state
@@ -172,6 +183,7 @@ class StateStore:
                 raise StateError(f'{key}: {exc}') from exc
 
     def save_unlocked(self, state: dict[str, Any]) -> None:
+        _state_version(state)
         self.directory.mkdir(parents=True, exist_ok=True)
         normalized = default_state()
         normalized["connection"] = state.get("connection")
