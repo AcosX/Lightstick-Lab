@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lightstick-control contributors
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -120,6 +121,49 @@ class CliParsingTests(unittest.TestCase):
     def test_zone_all_comma_and_repeated_forms(self):
         self.assertEqual(parse_zones(["A,C", "b"]), ("A", "B", "C"))
         self.assertEqual(parse_zones(["all"]), D8_ZONES)
+
+    def test_zone_errors_are_usage_errors_before_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory))
+            with (
+                patch("lightstick_demo.cli.StateStore", return_value=store),
+                patch.object(AutoDiscovery, "connect") as connect,
+            ):
+                for protocol, zones in (
+                    ("protocol_d8", [""]),
+                    ("protocol_d8", ["A,"]),
+                    ("protocol_d8", ["all", " "]),
+                    ("protocol_d8", ["A,J"]),
+                    ("protocol_00", [",P"]),
+                    ("protocol_00", ["A, ,P"]),
+                    ("protocol_00", ["A", "P,,B"]),
+                ):
+                    args = ["--protocol", protocol, "--rgb", "66CCFF", "--json"]
+                    for zone in zones:
+                        args.extend(["--zone", zone])
+                    with self.subTest(protocol=protocol, zones=zones), patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                        code = main(args)
+                        self.assertEqual(code, EXIT_USAGE)
+                        payload = json.loads(stdout.getvalue())
+                        self.assertEqual(payload["error"]["code"], "usage")
+                        self.assertIn("zone", payload["error"]["message"])
+                connect.assert_not_called()
+            self.assertFalse(store.path.exists())
+
+    def test_dry_run_expands_zones_for_selected_protocol(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory))
+            for protocol, zones, expected in (
+                ("protocol_d8", ["ALL", "a"], D8_ZONES),
+                ("protocol_00", [" all "], "ABCDEFGHIJKLMNOP"),
+                ("protocol_00", [" p, A ", "a,B"], "ABP"),
+            ):
+                with self.subTest(protocol=protocol, zones=zones):
+                    args = ["--protocol", protocol, "--rgb", "66CCFF", "--dry-run"]
+                    for zone in zones:
+                        args.extend(["--zone", zone])
+                    result = execute(build_parser().parse_args(args), store=store)
+                    self.assertEqual(result["zones"], list(expected))
 
     def test_frequency_validation_matches_firmware_middle_band(self):
         validate_radio_args(378_000_000, -20)
