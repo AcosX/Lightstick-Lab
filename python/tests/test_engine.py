@@ -2,6 +2,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from lightstick_demo.engine import Engine
 from lightstick_demo.model import LogicalUpdate, LogicalState, RadioSettings
 from lightstick_demo.protocols.registry import ProtocolRegistry
@@ -40,6 +41,26 @@ class EngineTests(unittest.TestCase):
         self.store.save_unlocked(state)
         self.assertEqual(self.store.load_unlocked(), state)
         self.assertEqual(state['protocol_states']['protocol_d8']['slots'], list(range(1,10)))
+
+    def test_preview_and_tx_reuse_discovery_but_read_fresh_state(self):
+        update = LogicalUpdate(('A',), (1, 2, 3))
+        with patch('lightstick_demo.plugin_registry.pkgutil.iter_modules', side_effect=AssertionError('不应重复扫描插件')):
+            first = self.store.load_unlocked()
+            first['protocol_states']['protocol_d8']['slots'][1] = 42
+            self.assertEqual(self.engine.preview(update).next_state['slots'][1], 0)
+            self.engine.execute_update(update)
+            self.store.path.write_text('{"d8_slots":[0,5,0,0,0,0,0,0,0]}')
+            self.assertEqual(self.engine.preview(update).next_state['slots'][1], 5)
+            self.engine.execute_update(update)
+            self.assertEqual(self.store.load_unlocked()['d8_slots'][:2], [0x123, 5])
+
+    def test_new_store_discovers_protocols_independently(self):
+        with patch('lightstick_demo.state.ProtocolRegistry', wraps=ProtocolRegistry) as discover:
+            other = StateStore(self.store.directory)
+            other.save_unlocked(other.load_unlocked())
+            self.store.load_unlocked()
+        discover.assert_called_once_with()
+
     def test_invalid_capability_no_tx(self):
         with self.assertRaisesRegex(ValueError, 'unsupported_zone = J'):
             self.engine.submit_update(LogicalUpdate(('J',),(1,2,3)))

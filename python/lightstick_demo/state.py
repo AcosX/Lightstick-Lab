@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .protocols.registry import ProtocolRegistry
 
 
 STATE_VERSION = 2
@@ -39,7 +40,7 @@ def default_state_dir() -> Path:
     return (Path(base) if base else Path.home() / ".local" / "state") / "lightstick-lab"
 
 
-def default_state() -> dict[str, Any]:
+def default_state(registry: ProtocolRegistry | None = None) -> dict[str, Any]:
     state = {
         "version": STATE_VERSION,
         "connection": None,
@@ -49,8 +50,8 @@ def default_state() -> dict[str, Any]:
         "connector_configs": {},
 
     }
-    from .protocols.registry import ProtocolRegistry
-    for key, plugin in ProtocolRegistry().plugins.items():
+    registry = registry or ProtocolRegistry()
+    for key, plugin in registry.plugins.items():
         state['protocol_states'][key] = plugin.initial_state()
         export = getattr(plugin, 'export_legacy', None)
         if export:
@@ -124,6 +125,8 @@ class StateStore:
         self.directory = Path(directory) if directory is not None else default_state_dir()
         self.path = self.directory / "state.json"
         self._lock = ProcessFileLock(self.directory / "state.lock", timeout=lock_timeout)
+        # 每个存储实例只发现一次插件。状态仍需逐次从磁盘加载，以保留其他进程的更新。
+        self._registry = ProtocolRegistry()
 
     @contextmanager
     def locked(self) -> Iterator["StateStore"]:
@@ -132,14 +135,14 @@ class StateStore:
 
     def load_unlocked(self) -> dict[str, Any]:
         if not self.path.exists():
-            return default_state()
+            return default_state(self._registry)
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise StateError(f"无法读取状态: {exc}") from exc
         if not isinstance(raw, dict):
             raise StateError("状态文件必须为 JSON object")
-        state = default_state()
+        state = default_state(self._registry)
         connection = raw.get("connection")
         if connection is not None:
             if not isinstance(connection, dict):
@@ -152,17 +155,14 @@ class StateStore:
         self._migrate_plugins(state)
         return state
 
-    @staticmethod
-    def _migrate_plugins(state):
-        from .protocols.registry import ProtocolRegistry
+    def _migrate_plugins(self, state):
         if not isinstance(state['protocol_states'], dict) or not isinstance(state['connector_configs'], dict):
             raise StateError('Plugin state/configuration must be an object')
         if not isinstance(state.get('selected_protocol'), str):
             raise StateError('selected_protocol must be a string')
         if state.get('selected_connector') is not None and not isinstance(state['selected_connector'], str):
             raise StateError('selected_connector must be a string or null')
-        registry = ProtocolRegistry()
-        for key, plugin in registry.plugins.items():
+        for key, plugin in self._registry.plugins.items():
             try:
                 state['protocol_states'][key] = plugin.migrate_state(state['protocol_states'].get(key, {}), state)
                 export = getattr(plugin, 'export_legacy', None)
@@ -173,7 +173,7 @@ class StateStore:
 
     def save_unlocked(self, state: dict[str, Any]) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        normalized = default_state()
+        normalized = default_state(self._registry)
         normalized["connection"] = state.get("connection")
         normalized.update(state)
         normalized['version'] = STATE_VERSION
