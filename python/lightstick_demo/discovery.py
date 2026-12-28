@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from typing import Any, Callable, Iterable
 
 from .transports import (
@@ -86,36 +88,49 @@ def is_target_ble_device(device: dict[str, Any]) -> bool:
     return normalized in expected
 
 
+def _wifi_url(payload: bytes, sender_ip: str) -> str | None:
+    try:
+        message = json.loads(payload.decode("utf-8"))
+        if not isinstance(message, dict):
+            return None
+        host = message.get("ip", sender_ip)
+        if not isinstance(host, str):
+            return None
+        ip = IPv4Address(host.strip())
+        port = message.get("http_port", 80)
+        if isinstance(port, str) and port.isdecimal():
+            port = int(port)
+    except (ValueError, RecursionError):
+        return None
+    if ip.is_unspecified or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    return f"http://{ip}" if port == 80 else f"http://{ip}:{port}"
+
+
 def discover_wifi_urls(timeout: float = 0.8) -> list[str]:
-    """Broadcast the firmware discovery message and collect unique HTTP URLs."""
+    """在同一个扫描窗口内收集去重后的桥接器地址。"""
 
     urls: list[str] = []
     seen: set[str] = set()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.settimeout(max(0.05, timeout))
+        window = max(0.05, timeout)
+        sock.settimeout(window)
         sock.bind(("", 0))
         sock.sendto(DISCOVERY_REQUEST, ("255.255.255.255", DISCOVERY_PORT))
+        # 重复或无效回复同样占用时间，不能让每次 recvfrom 重新获得完整窗口。
+        deadline = time.monotonic() + window
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
             try:
                 payload, address = sock.recvfrom(4096)
             except socket.timeout:
                 break
-            try:
-                message = json.loads(payload.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError):
-                continue
-            if not isinstance(message, dict):
-                continue
-            ip = str(message.get("ip") or address[0] or "").strip()
-            if not ip or ip == "0.0.0.0":
-                continue
-            try:
-                port = int(message.get("http_port") or 80)
-            except (TypeError, ValueError):
-                continue
-            url = f"http://{ip}" if port == 80 else f"http://{ip}:{port}"
-            if url not in seen:
+            url = _wifi_url(payload, address[0])
+            if url is not None and url not in seen:
                 seen.add(url)
                 urls.append(url)
     return urls

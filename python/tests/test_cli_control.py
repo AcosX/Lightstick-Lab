@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from lightstick_demo.discovery import (
     DiscoveryError,
     DiscoveryResult,
     IdentityError,
+    discover_wifi_urls,
     is_target_ble_device,
     validate_bridge_info,
 )
@@ -225,6 +227,45 @@ class DiscoveryTests(unittest.TestCase):
             [port["device"] for port in sorted_serial_ports(ports)],
             ["/dev/cu.usbmodem01", "/dev/ttyACM0", "/dev/ttyUSB0", "COM9"],
         )
+
+    def test_wifi_discovery_has_one_deadline_even_with_continuous_replies(self):
+        peer = ("192.0.2.1", 4210)
+        with patch("lightstick_demo.discovery.socket.socket") as create_socket:
+            sock = create_socket.return_value.__enter__.return_value
+            sock.recvfrom.side_effect = [
+                (b'{"ip":"192.0.2.1"}', peer),
+                (b'{"ip":"192.0.2.1"}', peer),
+                (b"bad JSON", peer),
+                (b'{"ip":"192.0.2.2"}', peer),
+                socket.timeout(),
+            ]
+            with patch("time.monotonic", side_effect=[10, 10, 10.25, 10.75, 11]):
+                urls = discover_wifi_urls(timeout=1)
+        self.assertEqual(urls, ["http://192.0.2.1"])
+        self.assertEqual(sock.recvfrom.call_count, 3)
+        self.assertEqual([call.args[0] for call in sock.settimeout.call_args_list[-3:]], [1, 0.75, 0.25])
+
+    def test_wifi_discovery_skips_bad_replies_without_losing_candidates(self):
+        peer = ("192.0.2.1", 4210)
+        with patch("lightstick_demo.discovery.socket.socket") as create_socket:
+            sock = create_socket.return_value.__enter__.return_value
+            sock.recvfrom.side_effect = [
+                (b'{"ip":"192.0.2.1"}', peer),
+                (b'{"ip":"192.0.2.1","http_port":80}', peer),
+                (b'{"ip":"192.0.2.3","http_port":1e500}', peer),
+                (b'{"ip":"192.0.2.3","http_port":65536}', peer),
+                (b'{"ip":"192.0.2.3","http_port":0}', peer),
+                (b'{"ip":"192.0.2.3","http_port":true}', peer),
+                (b'{"ip":"192.0.2.3","http_port":1.2}', peer),
+                (b'{"ip":"0.0.0.0"}', peer),
+                (b'{"ip":false,"http_port":8082}', peer),
+                (b'{"ip":"not an address"}', peer),
+                (b'{"ip":"192.0.2.2","http_port":"8080"}', peer),
+                (b'{"device":"Lightstick-N16R8","http_port":8081}', peer),
+                socket.timeout(),
+            ]
+            urls = discover_wifi_urls()
+        self.assertEqual(urls, ["http://192.0.2.1", "http://192.0.2.2:8080", "http://192.0.2.1:8081"])
 
     def test_wifi_udp_candidate_is_attempted_before_mdns(self):
         made = []
