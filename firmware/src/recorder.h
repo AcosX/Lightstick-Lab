@@ -43,6 +43,7 @@ struct RecorderSnapshot {
   uint64_t usbTotalBytes = 0;
   uint64_t usbFreeBytes = 0;
   bool recording = false;
+  bool stopPending = false;
   String recordingName;
   String currentFile;
   uint32_t segmentIndex = 0;
@@ -64,6 +65,10 @@ struct RecorderSnapshot {
   String clientHeaderBase64;
   String stopReason;
   String lastError;
+
+  bool clientCompleteWithoutKnownDrops() const {
+    return clientEndOfStream && !stopPending && droppedIsrEdges == 0 && droppedPsramEdges == 0;
+  }
 };
 
 struct ClientRecordingStart {

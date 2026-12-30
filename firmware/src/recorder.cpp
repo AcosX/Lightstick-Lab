@@ -4,6 +4,7 @@
 
 #include <ArduinoJson.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -72,6 +73,10 @@ enum class RecordingTarget : uint8_t {
   Client,
 };
 
+// Only the stateMutex owner advances the phase. The capture task must stay
+// live through both drain phases, including between STOP retries.
+enum class RecordingPhase : uint8_t { Idle, Capturing, NeedDrain, AwaitDrain, Closing };
+
 struct UsbEventMessage {
   msc_host_event_t event;
 };
@@ -90,12 +95,11 @@ volatile size_t ringHead = 0;
 volatile size_t ringTail = 0;
 
 volatile bool captureEnabled = false;
-volatile bool recordingActive = false;
+std::atomic<RecordingPhase> phase{RecordingPhase::Idle};
 volatile uint32_t droppedIsrEdges = 0;
-volatile RecordingTarget recordingTarget = RecordingTarget::None;
+std::atomic<RecordingTarget> recordingTarget{RecordingTarget::None};
 uint64_t captureStartUs = 0;
-uint64_t recordingStartedMs = 0;
-uint64_t recordingStoppedElapsedMs = 0;
+uint64_t captureEndUs = 0;
 uint64_t recordingUtcEpochMs = 0;
 uint64_t capturedEdges = 0;
 uint64_t writtenEdges = 0;
@@ -115,6 +119,9 @@ String recordingStopReason;
 uint32_t currentSegmentIndex = 0;
 uint64_t currentSegmentBytes = 0;
 FILE* currentFile = nullptr;
+// Written under fileMutex. Publish the first error once, until the next start.
+std::atomic<bool> storageFailed{false};
+String storageError;
 
 bool clientRecordingAvailable = false;
 String clientSessionId;
@@ -138,6 +145,27 @@ volatile uint64_t lastAcceptedEdgeTimestampUs = 0;
 
 msc_host_device_handle_t usbDevice = nullptr;
 msc_host_vfs_handle_t usbVfs = nullptr;
+
+void startCaptureClock() {
+  captureStartUs = static_cast<uint64_t>(esp_timer_get_time());
+  captureEndUs = UINT64_MAX;
+}
+
+// Both the USB writer and STOP can end capture. Freeze the time once, before
+// waiting for the capture queue or storage, even if STOP needs to be retried.
+void freezeCaptureClock() {
+  portENTER_CRITICAL(&ringMux);
+  if (captureEndUs == UINT64_MAX) captureEndUs = static_cast<uint64_t>(esp_timer_get_time());
+  portEXIT_CRITICAL(&ringMux);
+}
+
+uint64_t recordingElapsedMs() {
+  portENTER_CRITICAL(&ringMux);
+  const uint64_t end = captureEndUs == UINT64_MAX
+    ? static_cast<uint64_t>(esp_timer_get_time()) : captureEndUs;
+  portEXIT_CRITICAL(&ringMux);
+  return (end - captureStartUs) / 1000;
+}
 
 String espError(const char* operation, esp_err_t error) {
   String message(operation);
@@ -283,6 +311,7 @@ bool pushRing(const PulseRecord& record) {
   if (next != ringTail) {
     psramRing[ringHead] = record;
     ringHead = next;
+    ++capturedEdges;
     stored = true;
   } else {
     ++droppedPsramEdges;
@@ -367,12 +396,31 @@ void IRAM_ATTR edgeInterrupt() {
   if (wake == pdTRUE) portYIELD_FROM_ISR();
 }
 
-bool writeMetadataLocked(bool completed) {
-  if (!usbMounted || recordingName.isEmpty()) return false;
-  const String path = String(RECORDING_DIR) + "/" + recordingName + ".json";
-  FILE* metadata = fopen(path.c_str(), "w");
-  if (metadata == nullptr) {
-    lastError = String("metadata open failed: ") + strerror(errno);
+void rememberIoError(String& error, const char* operation) {
+  const int code = errno;
+  if (error.isEmpty()) error = String(operation) + ": " + strerror(code ? code : EIO);
+  if (error.isEmpty()) error = "I/O error";
+}
+
+void finishStream(FILE*& stream, String& error) {
+  if (stream == nullptr) return;
+  if (error.isEmpty() && fflush(stream) != 0) rememberIoError(error, "USB flush failed");
+  if (fclose(stream) != 0) rememberIoError(error, "USB close failed");
+  stream = nullptr;
+}
+
+void failStorageLocked(const String& error) {
+  if (storageFailed) return;
+  captureEnabled = false;
+  freezeCaptureClock();
+  storageError = error;
+  if (storageError.isEmpty()) storageError = "I/O error";
+  storageFailed = true;
+}
+
+bool writeMetadataLocked(bool completed, String& error) {
+  if (!usbMounted || recordingName.isEmpty()) {
+    error = "USB metadata unavailable";
     return false;
   }
 
@@ -396,7 +444,7 @@ bool writeMetadataLocked(bool completed) {
   document["stop_on_buffer_overflow"] = activeRecordingConfig.stopOnBufferOverflow;
   document["start_level"] = recordingStartLevel;
   document["utc_epoch_ms"] = recordingUtcEpochMs;
-  document["duration_ms"] = completed ? recordingStoppedElapsedMs : millis() - recordingStartedMs;
+  document["duration_ms"] = recordingElapsedMs();
   document["captured_edges"] = capturedEdges;
   document["written_edges"] = writtenEdges;
   document["dropped_isr_edges"] = droppedIsrEdges;
@@ -406,9 +454,36 @@ bool writeMetadataLocked(bool completed) {
   document["segment_count"] = currentSegmentIndex + 1;
   String json;
   serializeJsonPretty(document, json);
-  fwrite(json.c_str(), 1, json.length(), metadata);
-  fputc('\n', metadata);
-  fclose(metadata);
+  if (document.overflowed() || json.isEmpty() || json.length() != measureJsonPretty(document)) {
+    error = "metadata serialization failed";
+    return false;
+  }
+
+  // A failed close can leave apparently valid JSON. Publish only a fully
+  // written and closed file, keeping the old "recording" marker until then.
+  const String path = String(RECORDING_DIR) + "/" + recordingName + ".json";
+  const String temporary = path + ".tmp";
+  FILE* metadata = fopen(temporary.c_str(), "w");
+  if (metadata == nullptr) {
+    rememberIoError(error, "metadata open failed");
+    return false;
+  }
+  if (fwrite(json.c_str(), 1, json.length(), metadata) != json.length()
+      || fputc('\n', metadata) == EOF || ferror(metadata)) {
+    rememberIoError(error, "metadata write failed");
+  }
+  finishStream(metadata, error);
+  if (error.isEmpty() && rename(temporary.c_str(), path.c_str()) != 0) {
+    // FatFs can reject replacement of an existing destination.
+    if (!completed || errno != EEXIST || unlink(path.c_str()) != 0
+        || rename(temporary.c_str(), path.c_str()) != 0) {
+      rememberIoError(error, "metadata rename failed");
+    }
+  }
+  if (!error.isEmpty()) {
+    unlink(temporary.c_str());
+    return false;
+  }
   return true;
 }
 
@@ -416,6 +491,7 @@ bool recordingNameCollisionLocked(const String& name, String& existingPath) {
   const String prefix = String(RECORDING_DIR) + "/" + name;
   const char* suffixes[] = {
     ".json",
+    ".json.tmp",
     "_000.lsr",
     "_000.lsr.part",
     ".lsr",
@@ -438,8 +514,7 @@ bool openSegmentLocked(String& error) {
   currentFilePath = String(RECORDING_DIR) + "/" + recordingName + suffix;
   const int descriptor = open(currentFilePath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0664);
   if (descriptor < 0) {
-    error = String("recording open failed: ") + strerror(errno);
-    lastError = error;
+    rememberIoError(error, "recording open failed");
     currentFilePath = "";
     return false;
   }
@@ -449,18 +524,15 @@ bool openSegmentLocked(String& error) {
     close(descriptor);
     unlink(currentFilePath.c_str());
     error = String("recording stream setup failed: ") + strerror(savedErrno);
-    lastError = error;
     currentFilePath = "";
     return false;
   }
   setvbuf(currentFile, nullptr, _IOFBF, 16 * 1024);
 
   const RecordingHeader header = makeRecordingHeader();
-  if (fwrite(&header, sizeof(header), 1, currentFile) != 1) {
-    error = String("recording header write failed: ") + strerror(errno);
-    lastError = error;
-    fclose(currentFile);
-    currentFile = nullptr;
+  if (fwrite(&header, sizeof(header), 1, currentFile) != 1 || ferror(currentFile)) {
+    rememberIoError(error, "recording header write failed");
+    finishStream(currentFile, error);
     unlink(currentFilePath.c_str());
     currentFilePath = "";
     currentSegmentBytes = 0;
@@ -478,11 +550,13 @@ void captureTask(void*) {
       xSemaphoreGive(captureDrainSemaphore);
       continue;
     }
-    if (!recordingActive || event.timestampUs < captureStartUs) continue;
+    if (phase == RecordingPhase::Idle || event.timestampUs < captureStartUs) continue;
     if (!captureEnabled && automaticStopReason != AutomaticStopReason::None) continue;
     if (activeRecordingConfig.minEdgeIntervalUs > 0 && lastAcceptedEdgeTimestampUs > 0
         && event.timestampUs - lastAcceptedEdgeTimestampUs < activeRecordingConfig.minEdgeIntervalUs) {
+      portENTER_CRITICAL(&ringMux);
       ++filteredEdges;
+      portEXIT_CRITICAL(&ringMux);
       continue;
     }
     lastAcceptedEdgeTimestampUs = event.timestampUs;
@@ -490,7 +564,6 @@ void captureTask(void*) {
     record.timeUs = event.timestampUs - captureStartUs;
     record.level = event.level;
     if (pushRing(record)) {
-      ++capturedEdges;
       if (ringUsedRecords() * 100ULL
           >= ringCapacity * activeRecordingConfig.bufferStopThresholdPercent) {
         captureEnabled = false;
@@ -508,24 +581,16 @@ void writerTask(void*) {
   PulseRecord batch[WRITE_BATCH_RECORDS];
   uint32_t lastFlushMs = millis();
   while (true) {
-    if (recordingTarget == RecordingTarget::Client) {
-      // Client reads acknowledge records from this ring; the USB writer must not consume them.
-      delay(2);
-      continue;
-    }
-    if (ringUsedRecords() == 0) {
+    if (recordingTarget != RecordingTarget::Usb || storageFailed || ringUsedRecords() == 0) {
       delay(2);
       continue;
     }
 
-    if (currentFile == nullptr) {
-      // A storage failure stops capture and leaves the remaining ring tail for
-      // stop() to account; never pop it into nowhere.
-      delay(2);
-      continue;
-    }
-
-    if (xSemaphoreTake(fileMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    if (xSemaphoreTake(fileMutex, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
+    // The session may have changed while the writer was blocked. In particular,
+    // never consume a client session's unacknowledged tail.
+    if (recordingTarget != RecordingTarget::Usb || storageFailed || currentFile == nullptr) {
+      xSemaphoreGive(fileMutex);
       continue;
     }
     const size_t count = popRing(batch, WRITE_BATCH_RECORDS);
@@ -534,60 +599,43 @@ void writerTask(void*) {
       continue;
     }
 
-    if (currentFile != nullptr) {
-      const size_t bytes = count * sizeof(PulseRecord);
-      if (currentSegmentBytes + bytes > SEGMENT_LIMIT_BYTES) {
-        fflush(currentFile);
-        fclose(currentFile);
-        currentFile = nullptr;
+    String error;
+    if (currentSegmentBytes + count * sizeof(PulseRecord) > SEGMENT_LIMIT_BYTES) {
+      finishStream(currentFile, error);
+      if (error.isEmpty()) {
         ++currentSegmentIndex;
-        String openError;
-        if (!openSegmentLocked(openError)) {
-          captureEnabled = false;
-          automaticStopReason = AutomaticStopReason::StorageFailure;
-          detachInterrupt(digitalPinToInterrupt(capturePin));
-          lastError = openError.isEmpty() ? "USB segment rollover failed" : openError;
-          recordingStopReason = "usb_rollover_failed";
-          recordingStoppedElapsedMs = millis() - recordingStartedMs;
-          recordingActive = false;
-          if (currentSegmentIndex > 0) --currentSegmentIndex;
-          currentSegmentBytes = 0;
-          if (!restoreRingFront(batch, count)) {
-            portENTER_CRITICAL(&ringMux);
-            droppedPsramEdges += count;
-            portEXIT_CRITICAL(&ringMux);
-          }
-        }
+        if (!openSegmentLocked(error)) --currentSegmentIndex;
       }
-      if (currentFile != nullptr) {
-        const size_t written = fwrite(batch, sizeof(PulseRecord), count, currentFile);
-        writtenEdges += written;
-        currentSegmentBytes += written * sizeof(PulseRecord);
-        if (written != count) {
-          lastError = String("USB write failed: ") + strerror(errno);
-          portENTER_CRITICAL(&ringMux);
-          droppedPsramEdges += count - written;
-          portEXIT_CRITICAL(&ringMux);
-          recordingStopReason = "usb_write_failed";
-          recordingStoppedElapsedMs = millis() - recordingStartedMs;
-          recordingActive = false;
-          captureEnabled = false;
-          automaticStopReason = AutomaticStopReason::StorageFailure;
-          detachInterrupt(digitalPinToInterrupt(capturePin));
-        }
-        if (millis() - lastFlushMs >= 1000) {
-          fflush(currentFile);
-          lastFlushMs = millis();
-        }
+      if (!error.isEmpty() && !restoreRingFront(batch, count)) {
+        portENTER_CRITICAL(&ringMux);
+        droppedPsramEdges += count;
+        portEXIT_CRITICAL(&ringMux);
       }
-    } else {
+    }
+
+    if (error.isEmpty()) {
+      const size_t written = fwrite(batch, sizeof(PulseRecord), count, currentFile);
       portENTER_CRITICAL(&ringMux);
-      droppedPsramEdges += count;
+      writtenEdges += written;
+      droppedPsramEdges += count - written;
       portEXIT_CRITICAL(&ringMux);
+      currentSegmentBytes += written * sizeof(PulseRecord);
+      if (written != count || ferror(currentFile)) {
+        rememberIoError(error, "USB write failed");
+      } else if (millis() - lastFlushMs >= 1000) {
+        if (fflush(currentFile) != 0) rememberIoError(error, "USB flush failed");
+        lastFlushMs = millis();
+      }
+    }
+    if (!error.isEmpty()) {
+      failStorageLocked(error);
+      finishStream(currentFile, error);
     }
     xSemaphoreGive(fileMutex);
   }
 }
+
+bool stopLocked(String& error, const String& reason);
 
 void usbDaemonTask(void*) {
   while (true) {
@@ -603,6 +651,12 @@ void mscEventCallback(const msc_host_event_t* event, void*) {
   xQueueSend(usbEventQueue, &message, 0);
 }
 
+void reportMountError(const char* operation, esp_err_t result) {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  if (phase == RecordingPhase::Idle) lastError = espError(operation, result);
+  xSemaphoreGive(stateMutex);
+}
+
 void storageTask(void*) {
   UsbEventMessage message{};
   while (true) {
@@ -611,7 +665,7 @@ void storageTask(void*) {
       if (usbDevice != nullptr) continue;
       esp_err_t result = msc_host_install_device(message.event.device.address, &usbDevice);
       if (result != ESP_OK) {
-        lastError = espError("USB device install failed", result);
+        reportMountError("USB device install failed", result);
         usbDevice = nullptr;
         continue;
       }
@@ -622,23 +676,35 @@ void storageTask(void*) {
       };
       result = msc_host_vfs_register(usbDevice, MOUNT_PATH, &mountConfig, &usbVfs);
       if (result != ESP_OK) {
-        lastError = espError("FAT32 mount failed", result);
+        reportMountError("FAT32 mount failed", result);
         msc_host_uninstall_device(usbDevice);
         usbDevice = nullptr;
         usbVfs = nullptr;
         continue;
       }
       mkdir(RECORDING_DIR, 0775);
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
       usbMounted = true;
-      lastError = "";
+      if (phase == RecordingPhase::Idle) lastError = "";
+      xSemaphoreGive(stateMutex);
     } else if (message.event.event == msc_host_event_t::MSC_DEVICE_DISCONNECTED) {
+      // Retire the handle before unregistering the VFS, even if capture drain
+      // times out and a later STOP must finish the session.
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      xSemaphoreTake(fileMutex, portMAX_DELAY);
       usbMounted = false;
-      if (recordingTarget == RecordingTarget::Usb
-          && (recordingActive || currentFile != nullptr || automaticStopReason != AutomaticStopReason::None)) {
-        String stopError;
-        recorder.stop(stopError);
-        if (!stopError.isEmpty()) lastError = stopError;
+      const bool stoppingUsb = recordingTarget == RecordingTarget::Usb;
+      if (stoppingUsb) {
+        String error = "USB drive disconnected";
+        failStorageLocked(error);
+        finishStream(currentFile, error);
       }
+      xSemaphoreGive(fileMutex);
+      if (stoppingUsb) {
+        String error;
+        stopLocked(error, "storage_failure");
+      }
+      xSemaphoreGive(stateMutex);
       if (usbVfs != nullptr) {
         msc_host_vfs_unregister(usbVfs);
         usbVfs = nullptr;
@@ -739,7 +805,7 @@ bool LightstickRecorder::start(
     xSemaphoreGive(stateMutex);
     return false;
   }
-  if (recordingActive) {
+  if (phase != RecordingPhase::Idle) {
     error = "recording is already active";
     xSemaphoreGive(stateMutex);
     return false;
@@ -782,7 +848,8 @@ bool LightstickRecorder::start(
   filteredEdges = 0;
   capturedEdges = 0;
   writtenEdges = 0;
-  recordingStoppedElapsedMs = 0;
+  storageFailed = false;
+  storageError = "";
   activeConfig = config;
   activeRecordingConfig = recordingConfig;
   stopOnBufferOverflowActive = recordingConfig.stopOnBufferOverflow;
@@ -804,16 +871,21 @@ bool LightstickRecorder::start(
   recordingStopReason = "active";
   recordingStartLevel = digitalRead(capturePin) ? 1 : 0;
 
-  if (!openSegmentLocked(error)) {
+  startCaptureClock();
+  error = "";
+  if (!openSegmentLocked(error) || !writeMetadataLocked(false, error)) {
+    failStorageLocked(error);
+    if (currentFile != nullptr) {
+      finishStream(currentFile, error);
+      unlink(currentFilePath.c_str());
+      currentFilePath = "";
+    }
     recordingTarget = RecordingTarget::None;
     xSemaphoreGive(fileMutex);
     xSemaphoreGive(stateMutex);
     return false;
   }
-  recordingStartedMs = millis();
-  captureStartUs = static_cast<uint64_t>(esp_timer_get_time());
-  recordingActive = true;
-  writeMetadataLocked(false);
+  phase = RecordingPhase::Capturing;
   xSemaphoreGive(fileMutex);
 
   pinMode(capturePin, INPUT);
@@ -843,7 +915,7 @@ bool LightstickRecorder::startClient(
     error = "recorder state is busy";
     return false;
   }
-  if (recordingActive) {
+  if (phase != RecordingPhase::Idle) {
     error = "recording is already active";
     xSemaphoreGive(stateMutex);
     return false;
@@ -877,7 +949,8 @@ bool LightstickRecorder::startClient(
   filteredEdges = 0;
   capturedEdges = 0;
   writtenEdges = 0;
-  recordingStoppedElapsedMs = 0;
+  storageFailed = false;
+  storageError = "";
   activeConfig = config;
   activeRecordingConfig = recordingConfig;
   stopOnBufferOverflowActive = recordingConfig.stopOnBufferOverflow;
@@ -898,9 +971,8 @@ bool LightstickRecorder::startClient(
   lastError = "";
   recordingStopReason = "active";
   recordingStartLevel = digitalRead(capturePin) ? 1 : 0;
-  recordingStartedMs = millis();
-  captureStartUs = static_cast<uint64_t>(esp_timer_get_time());
-  recordingActive = true;
+  startCaptureClock();
+  phase = RecordingPhase::Capturing;
 
   const RecordingHeader header = makeRecordingHeader();
   result.sessionId = clientSessionId;
@@ -919,68 +991,86 @@ bool LightstickRecorder::startClient(
   return true;
 }
 
+namespace {
+
+bool stopLocked(String& error, const String& reason) {
+  error = "";
+  if (phase == RecordingPhase::Idle) {
+    if (storageFailed) error = storageError;
+    return error.isEmpty();
+  }
+  if (phase == RecordingPhase::Capturing) {
+    captureEnabled = false;
+    detachInterrupt(digitalPinToInterrupt(capturePin));
+    freezeCaptureClock();
+    recordingStopReason = reason;
+    phase = RecordingPhase::NeedDrain;
+  }
+
+  // A full queue needs a new send attempt. After a successful send there is
+  // exactly one outstanding marker, even if its ACK arrives between retries.
+  if (phase == RecordingPhase::NeedDrain) {
+    EdgeEvent drainEvent{};
+    drainEvent.timestampUs = DRAIN_EVENT_TIMESTAMP;
+    if (xQueueSend(edgeQueue, &drainEvent, pdMS_TO_TICKS(500)) == pdTRUE) {
+      phase = RecordingPhase::AwaitDrain;
+    }
+  }
+  if (phase == RecordingPhase::AwaitDrain
+      && xSemaphoreTake(captureDrainSemaphore, pdMS_TO_TICKS(500)) == pdTRUE) {
+    phase = RecordingPhase::Closing;
+  }
+  if (phase != RecordingPhase::Closing) {
+    lastError = "timed out while draining capture queue";
+    error = storageFailed ? storageError : lastError;
+    return false;
+  }
+
+  lastError = "";
+  automaticStopReason = AutomaticStopReason::None;
+  if (recordingTarget == RecordingTarget::Client) {
+    // Keep the target and tail until the client acknowledges every chunk.
+    phase = RecordingPhase::Idle;
+    return true;
+  }
+
+  const uint32_t waitStart = millis();
+  while (!storageFailed && ringUsedRecords() > 0 && millis() - waitStart < 3000) delay(5);
+  if (xSemaphoreTake(fileMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    lastError = "timed out while closing recording";
+    error = storageFailed ? storageError : lastError;
+    return false;
+  }
+
+  // The writer cannot pop any more records while we account for the tail.
+  const size_t stranded = discardRingRecords(ringCapacity);
+  if (stranded > 0) {
+    droppedPsramEdges += stranded;
+    failStorageLocked("timed out while draining PSRAM recording buffer");
+  }
+  if (storageFailed) error = storageError;
+  finishStream(currentFile, error);
+  if (storageFailed || !error.isEmpty() || !writeMetadataLocked(true, error)) {
+    failStorageLocked(error);
+    error = storageError;
+  }
+
+  recordingTarget = RecordingTarget::None;
+  phase = RecordingPhase::Idle;
+  xSemaphoreGive(fileMutex);
+  return !storageFailed;
+}
+
+}  // namespace
+
 bool LightstickRecorder::stop(String& error, const String& reason) {
   if (stateMutex == nullptr || xSemaphoreTake(stateMutex, pdMS_TO_TICKS(6000)) != pdTRUE) {
     error = "recorder stop is already in progress";
     return false;
   }
-  const RecordingTarget target = recordingTarget;
-  captureEnabled = false;
-  detachInterrupt(digitalPinToInterrupt(capturePin));
-  if (!recordingActive && currentFile == nullptr
-      && !(target == RecordingTarget::Usb && automaticStopReason != AutomaticStopReason::None)) {
-    recordingTarget = RecordingTarget::None;
-    automaticStopReason = AutomaticStopReason::None;
-    xSemaphoreGive(stateMutex);
-    return true;
-  }
-
-  EdgeEvent drainEvent{};
-  drainEvent.timestampUs = DRAIN_EVENT_TIMESTAMP;
-  if (xQueueSend(edgeQueue, &drainEvent, pdMS_TO_TICKS(500)) != pdTRUE
-      || xSemaphoreTake(captureDrainSemaphore, pdMS_TO_TICKS(500)) != pdTRUE) {
-    error = "timed out while draining capture queue";
-    lastError = error;
-  }
-  recordingActive = false;
-  recordingStoppedElapsedMs = millis() - recordingStartedMs;
-  recordingStopReason = reason;
-  automaticStopReason = AutomaticStopReason::None;
-
-  if (target == RecordingTarget::Client) {
-    // Leave the PSRAM tail intact until the client acknowledges every chunk.
-    xSemaphoreGive(stateMutex);
-    return error.isEmpty();
-  }
-
-  const uint32_t writeDeadline = millis() + 3000;
-  while (ringUsedRecords() > 0 && static_cast<int32_t>(writeDeadline - millis()) > 0) delay(5);
-  if (ringUsedRecords() > 0) {
-    error = "timed out while draining PSRAM recording buffer";
-    lastError = error;
-    const size_t stranded = ringUsedRecords();
-    portENTER_CRITICAL(&ringMux);
-    droppedPsramEdges += stranded;
-    portEXIT_CRITICAL(&ringMux);
-    discardRingRecords(stranded);
-  }
-
-  if (xSemaphoreTake(fileMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
-    error = "timed out while closing recording";
-    lastError = error;
-    xSemaphoreGive(stateMutex);
-    return false;
-  }
-  if (currentFile != nullptr) {
-    fflush(currentFile);
-    fclose(currentFile);
-    currentFile = nullptr;
-  }
-  if (target == RecordingTarget::Usb && usbMounted) writeMetadataLocked(true);
-  recordingTarget = RecordingTarget::None;
-  xSemaphoreGive(fileMutex);
+  const bool stopped = stopLocked(error, reason);
   xSemaphoreGive(stateMutex);
-  return error.isEmpty();
+  return stopped;
 }
 
 bool LightstickRecorder::stopClient(const String& sessionId, String& error) {
@@ -988,35 +1078,31 @@ bool LightstickRecorder::stopClient(const String& sessionId, String& error) {
     error = "recorder state is busy";
     return false;
   }
-  const bool available = clientRecordingAvailable && recordingTarget == RecordingTarget::Client;
-  const bool sessionMatches = sessionId == clientSessionId;
-  const bool active = recordingActive;
-  xSemaphoreGive(stateMutex);
-
-  if (!available) {
+  bool stopped = false;
+  if (!clientRecordingAvailable || recordingTarget != RecordingTarget::Client) {
     error = "no client recording is available";
-    return false;
-  }
-  if (!sessionMatches) {
+  } else if (sessionId != clientSessionId) {
     error = "client recording session_id does not match";
-    return false;
+  } else {
+    stopped = stopLocked(error, "manual");
   }
-  return active ? stop(error, "manual") : true;
+  xSemaphoreGive(stateMutex);
+  return stopped;
 }
 
 bool LightstickRecorder::serviceAutomaticStop(String& error) {
-  AutomaticStopReason reason = automaticStopReason;
-  if (recordingTarget == RecordingTarget::None) return false;
-  if (!recordingActive && reason == AutomaticStopReason::None) return false;
-  if (reason == AutomaticStopReason::None && activeRecordingConfig.maxDurationMs > 0
-      && millis() - recordingStartedMs >= activeRecordingConfig.maxDurationMs) {
-    reason = AutomaticStopReason::MaxDuration;
+  if (stateMutex == nullptr || xSemaphoreTake(stateMutex, 0) != pdTRUE) return false;
+  AutomaticStopReason reason = AutomaticStopReason::None;
+  if (phase == RecordingPhase::Capturing) {
+    reason = storageFailed ? AutomaticStopReason::StorageFailure : automaticStopReason;
+    if (reason == AutomaticStopReason::None && activeRecordingConfig.maxDurationMs > 0
+        && recordingElapsedMs() >= activeRecordingConfig.maxDurationMs) {
+      reason = AutomaticStopReason::MaxDuration;
+    }
   }
-  if (reason == AutomaticStopReason::None) return false;
-
-  const String reasonText = automaticStopReasonName(reason);
-  stop(error, reasonText);
-  return true;
+  if (reason != AutomaticStopReason::None) stopLocked(error, automaticStopReasonName(reason));
+  xSemaphoreGive(stateMutex);
+  return reason != AutomaticStopReason::None;
 }
 
 bool LightstickRecorder::readClient(
@@ -1089,8 +1175,8 @@ bool LightstickRecorder::readClient(
   result.offsetBytes = sizeof(RecordingHeader) + result.sequenceStart * sizeof(PulseRecord);
   result.nextOffsetBytes = sizeof(RecordingHeader) + result.sequenceEnd * sizeof(PulseRecord);
   result.recordCount = clientPendingRecords;
-  result.active = recordingActive;
-  result.endOfStream = !recordingActive && clientPendingRecords == 0 && ringUsedRecords() == 0;
+  result.active = phase != RecordingPhase::Idle;
+  result.endOfStream = !result.active && clientPendingRecords == 0 && ringUsedRecords() == 0;
   xSemaphoreGive(stateMutex);
 
   if (!records.empty()) {
@@ -1111,22 +1197,25 @@ bool LightstickRecorder::readClient(
 
 RecorderSnapshot LightstickRecorder::snapshot() const {
   RecorderSnapshot value;
+  if (stateMutex != nullptr) xSemaphoreTake(stateMutex, portMAX_DELAY);
   const size_t bufferedRecords = ringUsedRecords();
   value.psramReady = psramReady;
   value.psramBufferBytes = ringCapacity * sizeof(PulseRecord);
   value.psramBufferUsedBytes = bufferedRecords * sizeof(PulseRecord);
   value.usbHostReady = usbHostReady;
   value.usbMounted = usbMounted;
-  value.recording = recordingActive;
+  value.recording = phase != RecordingPhase::Idle;
+  value.stopPending = value.recording && phase != RecordingPhase::Capturing;
   value.recordingName = recordingName;
-  value.currentFile = currentFilePath;
-  value.segmentIndex = currentSegmentIndex;
-  value.elapsedMs = recordingActive ? millis() - recordingStartedMs : recordingStoppedElapsedMs;
+  value.elapsedMs = recordingElapsedMs();
+  // The capture task and writer can update 64-bit counters on another core.
+  portENTER_CRITICAL(&ringMux);
   value.capturedEdges = capturedEdges;
   value.writtenEdges = writtenEdges;
-  value.droppedIsrEdges = droppedIsrEdges;
   value.droppedPsramEdges = droppedPsramEdges;
   value.filteredEdges = filteredEdges;
+  portEXIT_CRITICAL(&ringMux);
+  value.droppedIsrEdges = droppedIsrEdges;
   value.recordingTarget = recordingTargetName(recordingTarget);
   value.clientRecordingAvailable = clientRecordingAvailable;
   value.clientSessionId = clientSessionId;
@@ -1142,22 +1231,25 @@ RecorderSnapshot LightstickRecorder::snapshot() const {
       sizeof(header)
     );
   }
-  value.stopReason = recordingStopReason;
-  value.clientEndOfStream = clientRecordingAvailable && !recordingActive
+  value.clientEndOfStream = clientRecordingAvailable && !value.recording
     && clientPendingRecords == 0 && bufferedRecords == 0;
-  value.lastError = lastError;
+  const bool failed = storageFailed;
+  value.stopReason = failed ? "storage_failure" : recordingStopReason;
+  value.lastError = failed ? storageError : lastError;
 
-  if (usbMounted && fileMutex != nullptr
-      && xSemaphoreTake(fileMutex, pdMS_TO_TICKS(250)) == pdTRUE) {
+  if (fileMutex != nullptr && xSemaphoreTake(fileMutex, pdMS_TO_TICKS(250)) == pdTRUE) {
+    value.currentFile = currentFilePath;
+    value.segmentIndex = currentSegmentIndex;
     DWORD freeClusters = 0;
     FATFS* filesystem = nullptr;
-    if (f_getfree("0:", &freeClusters, &filesystem) == FR_OK && filesystem != nullptr) {
+    if (usbMounted && f_getfree("0:", &freeClusters, &filesystem) == FR_OK && filesystem != nullptr) {
       const uint64_t clusterBytes = static_cast<uint64_t>(filesystem->csize) * filesystem->ssize;
       value.usbTotalBytes = static_cast<uint64_t>(filesystem->n_fatent - 2) * clusterBytes;
       value.usbFreeBytes = static_cast<uint64_t>(freeClusters) * clusterBytes;
     }
     xSemaphoreGive(fileMutex);
   }
+  if (stateMutex != nullptr) xSemaphoreGive(stateMutex);
   return value;
 }
 
