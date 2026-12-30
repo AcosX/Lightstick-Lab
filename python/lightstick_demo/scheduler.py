@@ -93,7 +93,10 @@ class Scheduler:
             thread = self._thread
         if thread is not None:
             thread.join()  # Controller has a bounded TX deadline; never disconnect mid-TX.
-        self._thread = None
+        with self._condition:
+            # start() may have replaced the exited worker while join() was returning.
+            if self._thread is thread:
+                self._thread = None
 
     def _run(self):
         while True:

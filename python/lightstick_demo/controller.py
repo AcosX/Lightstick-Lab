@@ -29,6 +29,10 @@ class TxSubmissionUncertainError(TxOutcomeUncertainError):
     """The bridge may have received a TX command whose ACK was not observed."""
 
 
+class _TxTerminalFailure(TransportError):
+    """The bridge explicitly reported a failed or aborted transmission."""
+
+
 def tx_poll_timeout_seconds(args: dict[str, Any]) -> float:
     """Return a deadline that covers the firmware's bounded pulse TX."""
 
@@ -76,7 +80,7 @@ def wait_for_tx_result(
         if status in {"success", "sent", "completed"}:
             return result
         if status in {"error", "failed", "aborted"}:
-            raise TransportError(str(result.get("error") or f"TX {status}"))
+            raise _TxTerminalFailure(str(result.get("error") or f"TX {status}"))
         if status != "pending":
             raise TransportError(f"未知 TX result status: {status or '(empty)'}")
         sleep(min(0.05, max(0.01, deadline - clock())))
@@ -123,7 +127,10 @@ class Controller:
                             request_id,
                             tx_poll_timeout_seconds(args),
                         )
-                    except TransportTimeoutError as exc:
+                    except _TxTerminalFailure:
+                        raise
+                    except Exception as exc:
+                        # The bridge accepted this request. A failed poll cannot rule out TX.
                         raise TxOutcomeUncertainError(
                             f"TX_PULSES {request_id} 已提交，但未收到最终结果；为避免重复发射，未重试"
                         ) from exc

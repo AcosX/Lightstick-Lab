@@ -12,7 +12,7 @@ import struct
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from .transports import BaseTransport
 
@@ -52,11 +52,16 @@ class ClientRecording:
         self.name = name
         self.max_records = max(1, min(512, max_records))
         self.session_id: str | None = None
-        self.ack_sequence = 0
-        self.bytes_written = 0
+        self._reset_progress()
         self.last_status: dict[str, Any] = {}
         self._temp_path: Path | None = None
         self._discard_pending = False
+
+    def _reset_progress(self) -> None:
+        self.ack_sequence = 0
+        self.bytes_written = 0
+        self._prefix_crc32 = 0
+        self._pending_write_bytes = 0
 
     def start(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         result = self.transport.request(
@@ -71,8 +76,7 @@ class ClientRecording:
             raise ClientRecordingError("响应没有 session_id")
         self._discard_pending = False
         self.session_id = str(session_id)
-        self.ack_sequence = 0
-        self.bytes_written = 0
+        self._reset_progress()
         self.last_status = {}
         try:
             header = _first(result, "header_base64", "headerBase64")
@@ -100,6 +104,7 @@ class ClientRecording:
                 os.fsync(temporary.fileno())
             finally:
                 temporary.close()
+            self._prefix_crc32 = binascii.crc32(header_bytes)
             self.bytes_written = len(header_bytes)
             return result
         except Exception as exc:
@@ -236,8 +241,7 @@ class ClientRecording:
         self._cleanup_temp()
         self._discard_pending = False
         self.session_id = None
-        self.ack_sequence = 0
-        self.bytes_written = 0
+        self._reset_progress()
         return {
             "discarded": True,
             "session_id": session_id,
@@ -257,8 +261,11 @@ class ClientRecording:
     def drain(self, report: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         if not self.session_id:
             raise ClientRecordingError("没有活动的 recording session")
-        if not self._has_usable_temp():
+        if self._temp_path is None or not self._temp_path.is_file():
             raise ClientRecordingError("录制临时文件不可用，请恢复原文件后重试")
+        # 恢复后的首次 READ 会确认上一块。先核对磁盘上的前缀，避免逐块重复扫描。
+        with self._temp_path.open("rb") as handle:
+            self._verify_prefix(handle, max_tail=self._pending_write_bytes)
         while True:
             result = self.transport.request(
                 "READ_CLIENT_RECORDING",
@@ -300,6 +307,26 @@ class ClientRecording:
             raise ClientRecordingError("record block 不是 16-byte LSR1 record 的整数倍")
         return data
 
+    def _verify_prefix(self, handle: BinaryIO, *, max_tail: int = 0) -> None:
+        if self.bytes_written < LSR1_HEADER_BYTES or (self.bytes_written - LSR1_HEADER_BYTES) % LSR1_RECORD_BYTES:
+            raise ClientRecordingError("LSR1 文件长度不符合 header + record 对齐")
+        size = handle.seek(0, os.SEEK_END)
+        if not self.bytes_written <= size <= self.bytes_written + max_tail:
+            raise ClientRecordingError("录制临时文件长度与已确认的数据不匹配")
+        handle.seek(0)
+        header = handle.read(LSR1_HEADER_BYTES)
+        self._validate_header(header)
+        crc = binascii.crc32(header)
+        remaining = self.bytes_written - LSR1_HEADER_BYTES
+        while remaining:
+            chunk = handle.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ClientRecordingError("录制临时文件缺少已确认的数据")
+            crc = binascii.crc32(chunk, crc)
+            remaining -= len(chunk)
+        if crc != self._prefix_crc32:
+            raise ClientRecordingError("录制临时文件已确认的数据校验失败")
+
     def _append_durable(self, data: bytes) -> None:
         if self._temp_path is None:
             raise ClientRecordingError("recording 临时文件尚未建立")
@@ -311,9 +338,13 @@ class ClientRecording:
             if size > self.bytes_written:
                 handle.seek(self.bytes_written)
                 handle.truncate()
+            # 只有本次写入失败，恢复时才允许存在不超过这一块的未确认尾部。
+            self._pending_write_bytes = len(data)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        self._pending_write_bytes = 0
+        self._prefix_crc32 = binascii.crc32(data, self._prefix_crc32)
         self.bytes_written += len(data)
 
     @staticmethod
@@ -351,11 +382,8 @@ class ClientRecording:
     def _finalize(self) -> None:
         if self._temp_path is None:
             raise ClientRecordingError("recording 临时文件尚未建立")
-        if self.bytes_written < LSR1_HEADER_BYTES or (self.bytes_written - LSR1_HEADER_BYTES) % LSR1_RECORD_BYTES:
-            raise ClientRecordingError("LSR1 文件长度不符合 header + record 对齐")
         with self._temp_path.open("r+b") as handle:
-            if handle.seek(0, os.SEEK_END) != self.bytes_written:
-                raise ClientRecordingError("录制临时文件长度与已确认的数据不匹配")
+            self._verify_prefix(handle)
             os.fsync(handle.fileno())
         os.replace(self._temp_path, self.output_path)
         # 替换后临时文件已不存在，即使目录同步报错也不能再次排空该会话。
