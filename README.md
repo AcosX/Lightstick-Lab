@@ -177,4 +177,6 @@ ESP32 三种传输共用的请求、响应、录制与 Profile 接口见 [docs/r
 
 Python 客户端支持自动发现 `protocols/` 协议插件和 `server/` 外部输入插件。GUI、CLI 与外部控制共享 Engine；实时输入采用单 RF TX、状态去重和最多一个 latest-state pending。内置 **00 短命令**、**D8 RGB**、**LumaFlow UDP** 和 **CuePilot OSC**。
 
+客户端支持 v2 状态文件，并兼容 v1 和未标注版本的旧文件。若 `state.json` 中的版本号无效或高于当前支持的版本，GUI 会显示错误并保留原文件，CLI 返回 `state_error`（退出码 3）。请先备份文件，再使用兼容版本的客户端打开或恢复有效备份。
+
 [插件接口、状态迁移与验证说明](docs/architecture/plugins.md) · [CuePilot 可导入配置](docs/lightstick-cuepilot-schema.json) · [CuePilot 导入说明](docs/cuepilot.md) · [OSC 接口说明 JSON](docs/lightstick-osc-schema.json)
