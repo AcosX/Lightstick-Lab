@@ -182,6 +182,17 @@ class StateStore:
             except (ValueError, TypeError, AttributeError) as exc:
                 raise StateError(f'{key}: {exc}') from exc
 
+    def _guard_existing_version(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            # Preserve the explicit repair path for damaged or unreadable files.
+            return
+        if isinstance(raw, dict):
+            _state_version(raw)
+
     def save_unlocked(self, state: dict[str, Any]) -> None:
         _state_version(state)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -200,6 +211,7 @@ class StateStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._guard_existing_version()
             os.replace(temp_path, self.path)
         except OSError as exc:
             raise StateError(f"无法保存状态: {exc}") from exc

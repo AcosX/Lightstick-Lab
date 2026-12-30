@@ -1,4 +1,5 @@
 """Exercise actual Tk command bindings against a fake bridge, without RF."""
+import json
 import tempfile
 import time
 import tkinter as tk
@@ -38,6 +39,26 @@ class FakeBleBridge(FakeBridge, BleTransport):
     pass
 
 class CorruptStateTests(unittest.TestCase):
+    def test_invalid_versions_are_display_only(self):
+        for version in (None, True, 2.5, "2"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                store = StateStore(Path(directory))
+                original = json.dumps({"version": version, "future": {"keep": True}}).encode()
+                store.path.write_bytes(original)
+                app = None
+                try:
+                    try:
+                        app = LightstickApp(store)
+                    except tk.TclError as exc:
+                        self.skipTest(f"Tk display unavailable: {exc}")
+                    app.update()
+                    self.assertIn("状态文件读取失败", app.engine.warning)
+                    self.assertFalse(app._preview_valid)
+                    self.assertEqual(store.path.read_bytes(), original)
+                finally:
+                    if app is not None:
+                        app._close()
+
     def test_newer_state_is_display_only_even_when_switching_protocol(self):
         with tempfile.TemporaryDirectory() as directory:
             store = StateStore(Path(directory))
