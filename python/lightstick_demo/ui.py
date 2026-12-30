@@ -704,12 +704,22 @@ class LightstickApp(LegacyControls, tk.Tk):
     def _connect_owned_transport(self, transport):
         try:
             status = transport.connect()
-            self.engine.attach(transport)
-            self.engine.start()
-            return status
         except Exception:
-            transport.disconnect()
+            self._best_effort_disconnect(transport)
             raise
+        self.engine.attach(transport)
+        try:
+            self.engine.start()
+        except Exception:
+            if self.engine.transport is transport:
+                self._best_effort_disconnect(self.engine)
+            raise
+        return status
+
+    def _sync_disconnected(self, _result):
+        if self.engine.transport is None:
+            self.transport = None
+            self._update_transport_status(TransportStatus(self.transport_status.kind, False, "已断开"))
 
     def scan_serial_and_connect(self) -> None:
         def operation() -> dict[str, Any]:
@@ -721,7 +731,7 @@ class LightstickApp(LegacyControls, tk.Tk):
             transport = SerialTransport(port, 921600)
             return {"ports": ports, "transport": transport, "status": self._connect_owned_transport(transport)}
 
-        self._submit("scan-serial", operation, "串口已连接", self._connected_from_scan)
+        self._submit("scan-serial", operation, "串口已连接", self._connected_from_scan, self._sync_disconnected)
 
     def scan_ble_and_connect(self) -> None:
         def operation() -> dict[str, Any]:
@@ -738,7 +748,7 @@ class LightstickApp(LegacyControls, tk.Tk):
                 network = {"warning": str(exc)}
             return {"devices": devices, "device": device, "transport": transport, "status": status, "network": network}
 
-        self._submit("scan-ble", operation, "BLE 已连接", self._connected_from_scan)
+        self._submit("scan-ble", operation, "BLE 已连接", self._connected_from_scan, self._sync_disconnected)
 
     def _connected_from_scan(self, result: Any) -> None:
         if not isinstance(result, dict) or not isinstance(result.get("status"), TransportStatus):
@@ -760,9 +770,9 @@ class LightstickApp(LegacyControls, tk.Tk):
         self.refresh_bridge_status()
 
     @staticmethod
-    def _best_effort_disconnect(transport: BaseTransport) -> None:
+    def _best_effort_disconnect(owner: BaseTransport | Engine) -> None:
         try:
-            transport.disconnect()
+            owner.disconnect()
         except Exception:
             pass
 
@@ -776,18 +786,12 @@ class LightstickApp(LegacyControls, tk.Tk):
             transport = HttpTransport(url)
             return {"transport": transport, "status": self._connect_owned_transport(transport)}
 
-        self._submit("connect-http", operation, "HTTP 已连接", self._connected_from_scan)
+        self._submit("connect-http", operation, "HTTP 已连接", self._connected_from_scan, self._sync_disconnected)
 
     def disconnect_transport(self) -> None:
-        transport = self.transport
-        if transport is None:
+        if self.transport is None:
             return
-
-        def finished(status: Any) -> None:
-            self._update_transport_status(TransportStatus(self.transport_status.kind, False, "已断开"))
-            self.transport = None
-
-        self._submit("disconnect", self.engine.disconnect, "已断开", finished)
+        self._submit("disconnect", self.engine.disconnect, "已断开", self._sync_disconnected, self._sync_disconnected)
 
     def refresh_bridge_status(self) -> None:
         transport = self._connected_transport("无法刷新状态")

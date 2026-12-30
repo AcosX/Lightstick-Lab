@@ -4,7 +4,7 @@ import json
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lightstick_demo.transports import (
     BLE_COMMAND_UUID,
@@ -443,6 +443,41 @@ class TransportTests(unittest.TestCase):
                 sys.modules.pop("bleak", None)
             else:
                 sys.modules["bleak"] = original
+
+    def test_http_connect_closes_failed_health_check(self) -> None:
+        for step in ("get", "status", "import"):
+            with self.subTest(step=step):
+                transport = HttpTransport("http://a/")
+                session = Mock(spec=FakeSession)
+                failure = ImportError("dep") if step == "import" else OSError(step)
+                if step == "status":
+                    session.get.return_value.raise_for_status.side_effect = failure
+                else:
+                    session.get.side_effect = failure
+                session.close.side_effect = OSError("err")
+                requests = types.SimpleNamespace(Session=lambda: session)
+                with patch.dict(sys.modules, requests=requests), self.assertRaises(TransportError) as raised:
+                    transport.connect()
+                self.assertIs(raised.exception.__cause__, failure)
+                self.assertIsNone(transport.session)
+                session.get.assert_called_once_with("http://a/health", timeout=5)
+                transport.disconnect()
+                session.close.assert_called_once_with()
+
+    def test_http_connect_publishes_only_healthy_session(self) -> None:
+        transport = HttpTransport("http://a")
+        session = Mock(spec=FakeSession)
+        observed = []
+        session.get.return_value.raise_for_status.side_effect = lambda: observed.append(transport.session)
+        with patch.dict(sys.modules, requests=types.SimpleNamespace(Session=lambda: session)):
+            self.assertTrue(transport.connect().connected)
+        self.assertEqual(observed, [None])
+        self.assertIs(transport.session, session)
+        session.close.assert_not_called()
+        transport.disconnect()
+        transport.disconnect()
+        session.close.assert_called_once_with()
+        self.assertIsNone(transport.session)
 
     def test_http_request_and_health_shape(self) -> None:
         transport = HttpTransport("http://board.local/")

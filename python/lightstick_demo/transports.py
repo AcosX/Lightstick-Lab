@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, ClassVar, Iterable
 
@@ -249,15 +250,21 @@ class HttpTransport(BaseTransport):
             raise TransportError("HTTP 地址应以 http:// 或 https:// 开头")
         try:
             import requests
-
-            self.session = requests.Session()
-            response = self.session.get(f"{self.base_url}/health", timeout=5)
-            response.raise_for_status()
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise TransportError("缺少 requests，请先安装 requirements.txt") from exc
-        except Exception as exc:
-            self.session = None
-            raise TransportError(f"HTTP 连接失败: {exc}") from exc
+
+        with self._lock:
+            session = None
+            try:
+                session = requests.Session()
+                response = session.get(f"{self.base_url}/health", timeout=5)
+                response.raise_for_status()
+            except Exception as exc:
+                if session is not None:
+                    with suppress(Exception):
+                        session.close()
+                raise TransportError(f"HTTP 连接失败: {exc}") from exc
+            self.session = session
         return TransportStatus(self.kind, True, self.base_url)
 
     def disconnect(self) -> TransportStatus:
