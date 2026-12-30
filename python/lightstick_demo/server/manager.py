@@ -25,6 +25,7 @@ class ServerManager:
         self.engine = engine
         self.registry = registry or ServerRegistry()
         self.connector = None
+        self._enabled = None
         self.error = ''
 
     @serialized
@@ -41,9 +42,20 @@ class ServerManager:
             # A fresh instance per manager; never share sockets across windows.
             connector = copy.deepcopy(self.registry.plugins[connector_id])
             settings = {**connector.default_config, **(config or {})}
-            connector.start(Context(self.engine.submit_update, self.engine.status, settings))
+            enabled = threading.Event()
+            submit_update = self.engine.submit_update
+
+            def submit_if_enabled(updates):
+                # Drop early input without waiting on the manager lock: stop joins the receiver.
+                if not enabled.is_set():
+                    raise RuntimeError('Input dropped while connector was inactive')
+                return submit_update(updates)
+
+            connector.start(Context(submit_if_enabled, self.engine.status, settings))
             self._persist(connector_id, settings)
             self.connector = connector
+            self._enabled = enabled
+            enabled.set()
         except Exception as exc:
             if connector is not None:
                 connector.stop()
@@ -61,8 +73,10 @@ class ServerManager:
     @serialized
     def stop(self):
         if self.connector is not None:
+            self._enabled.clear()
             self.connector.stop()
             self.connector = None
+            self._enabled = None
 
     @serialized
     def close(self):
