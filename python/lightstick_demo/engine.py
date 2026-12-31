@@ -1,6 +1,6 @@
 """Shared lifecycle and transactional execution for GUI, CLI and connectors."""
 import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from .controller import Controller, TxOutcomeUncertainError
 from .discovery import AutoDiscovery, validate_bridge_info
 from .model import LogicalState, LogicalUpdate, RadioSettings
@@ -63,21 +63,29 @@ class Engine:
                 return found
 
     def attach(self, transport):
+        """Take ownership of a connected transport, closing any rejected candidate."""
         with self._input_lock:
-            self.scheduler.stop()
-            return self._attach(transport)
+            try:
+                self.scheduler.stop()
+                self._attach(transport)
+            except Exception:
+                if transport is not self.transport:
+                    with suppress(Exception):
+                        transport.disconnect()
+                raise
 
     def _attach(self, transport):
         with self._tx_lock:
             if self._closed:
                 raise RuntimeError('Engine closed')
             validate_bridge_info(transport.request('GET_INFO', {}))
+            if self.transport is not transport:
+                # A failed close can leave the old transport only partially usable.
+                self._accepting = False
+                self._disconnect_transport()
             self.scheduler.reset(recover=True)
-            old = self.transport
             self.transport = transport
             self._accepting = True
-            if old is not None and old is not transport:
-                old.disconnect()
 
     def select_protocol(self, protocol_id, *, blocking=True):
         if not self._input_lock.acquire(blocking=blocking):
@@ -196,10 +204,13 @@ class Engine:
             self._accepting = False
         self.scheduler.stop()
         with self._tx_lock:
-            transport, self.transport = self.transport, None
-            self.connection = None
-            if transport is not None:
-                transport.disconnect()
+            self._disconnect_transport()
+
+    def _disconnect_transport(self):
+        transport, self.transport = self.transport, None
+        self.connection = None
+        if transport is not None:
+            transport.disconnect()
 
     def stop(self):
         with self._input_lock:

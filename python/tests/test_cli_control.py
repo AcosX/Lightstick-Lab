@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lightstick_demo.cli import (
     EXIT_USAGE,
@@ -37,10 +37,12 @@ from lightstick_demo.discovery import (
     is_target_ble_device,
     validate_bridge_info,
 )
+from lightstick_demo.engine import Engine
 from lightstick_demo.protocol import D8_ZONES, d8_word
 from lightstick_demo.state import DEFAULT_D8_SLOTS, StateStore
 from lightstick_demo.transports import (
     BaseTransport,
+    HttpTransport,
     TransportError,
     TransportStatus,
     TransportTimeoutError,
@@ -311,6 +313,28 @@ class DiscoveryTests(unittest.TestCase):
             urls = discover_wifi_urls()
         self.assertEqual(urls, ["http://192.0.2.1", "http://192.0.2.2:8080", "http://192.0.2.1:8081"])
 
+    def test_wifi_discovery_closes_each_failed_session_and_keeps_winner(self):
+        cached, udp, invalid, winner = (Mock() for _ in range(4))
+        cached.get.side_effect = OSError("get")
+        udp.get.return_value.raise_for_status.side_effect = OSError("http")
+        requests = SimpleNamespace(Session=Mock(side_effect=[cached, udp, invalid, winner]))
+        discovery = AutoDiscovery(discover_wifi=lambda **_: ["http://b", "http://c"])
+        with (
+            patch.dict(sys.modules, requests=requests),
+            patch.object(HttpTransport, "request", side_effect=[{}, VALID_INFO]),
+        ):
+            result = discovery.connect("wifi", cached={"transport": "wifi", "endpoint": "http://a"})
+        self.assertEqual([a["source"] for a in result.attempts], ["cache", "udp", "udp", "mdns"])
+        self.assertEqual(
+            [a["error"]["type"] for a in result.attempts[:-1]], ["transport", "transport", "identity"]
+        )
+        for failed in (cached, udp, invalid):
+            failed.close.assert_called_once_with()
+        self.assertIs(result.transport.session, winner)
+        winner.close.assert_not_called()
+        result.transport.disconnect()
+        winner.close.assert_called_once_with()
+
     def test_wifi_udp_candidate_is_attempted_before_mdns(self):
         made = []
 
@@ -367,6 +391,78 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(DiscoveryError):
             discovery.connect("ble")
         self.assertEqual(made, [])
+
+
+class GuiConnectionTests(unittest.TestCase):
+    def setUp(self):
+        # Only the import needs Tk. Exercise the actual connection callbacks without a display.
+        with patch.dict(sys.modules, {
+            "tkinter": SimpleNamespace(Tk=object, ttk=None, filedialog=None, messagebox=None),
+            "tkinter.scrolledtext": SimpleNamespace(ScrolledText=None),
+        }):
+            import lightstick_demo.ui as ui
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.app = object.__new__(ui.LightstickApp)
+        self.app.engine = Engine(StateStore(Path(directory.name)))
+        self.addCleanup(self.app.engine.stop)
+        self.old = FakeTransport("old")
+        self.app.transport_status = self.old.connect()
+        self.app.engine.attach(self.old)
+        self.app.transport = self.old
+        self.app.header_status = Mock()
+        self.app.esp_status_var = Mock()
+        self.app.http_url_var = Mock()
+        self.app.http_url_var.get.return_value = "http://a"
+        self.new = FakeTransport("new")
+        self.new.disconnect = Mock()
+        self.ui = ui
+
+    def connect_http(self):
+        def submit(task, operation, message, callback=None, error_callback=None):
+            try:
+                operation()
+            except Exception as exc:
+                if error_callback:
+                    error_callback(str(exc))
+                raise
+
+        self.app._submit = submit
+        with patch.object(self.ui, "HttpTransport", return_value=self.new):
+            self.app.connect_http()
+
+    def test_attach_failure_closes_once_and_clears_gui(self):
+        with (
+            patch.object(self.old, "disconnect", side_effect=OSError("old")),
+            self.assertRaisesRegex(OSError, "old"),
+        ):
+            self.connect_http()
+        self.new.disconnect.assert_called_once_with()
+        self.assertIsNone(self.app.transport)
+        self.assertFalse(self.app.transport_status.connected)
+        self.assertIsNone(self.app.engine.transport)
+
+    def test_connect_failure_preserves_error_and_existing_connection(self):
+        self.new.connect = Mock(side_effect=OSError("get"))
+        self.new.disconnect.side_effect = OSError("err")
+        with self.assertRaisesRegex(OSError, "get"):
+            self.connect_http()
+        self.new.disconnect.assert_called_once_with()
+        self.assertIs(self.app.engine.transport, self.old)
+        self.assertIs(self.app.transport, self.old)
+        self.assertTrue(self.app.transport_status.connected)
+
+    def test_start_failure_releases_attached_transport_through_engine(self):
+        self.new.disconnect.side_effect = OSError("err")
+        with (
+            patch.object(self.app.engine, "start", side_effect=OSError("run")),
+            self.assertRaisesRegex(OSError, "run"),
+        ):
+            self.connect_http()
+        self.new.disconnect.assert_called_once_with()
+        self.assertIsNone(self.app.engine.transport)
+        self.assertIsNone(self.app.transport)
 
 
 class ControllerAndStateTests(unittest.TestCase):

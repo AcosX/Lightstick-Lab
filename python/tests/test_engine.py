@@ -3,13 +3,14 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from lightstick_demo.discovery import IdentityError
 from lightstick_demo.engine import Engine
 from lightstick_demo.model import LogicalUpdate, LogicalState, RadioSettings
 from lightstick_demo.protocols.registry import ProtocolRegistry
 from lightstick_demo.protocol import build_d8_transaction, build_partition_frame
 from lightstick_demo.scheduler import Scheduler
 from lightstick_demo.state import StateStore
-from test_cli_control import FakeTransport
+from test_cli_control import FakeTransport, FixedDiscovery
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
@@ -136,6 +137,79 @@ class CommitFailureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.engine.execute_update(LogicalUpdate(('B',),(2,3,4)))
         with self.assertRaises(RuntimeError): self.engine.select_protocol('protocol_00')
         self.assertEqual(sum(c[0]=='TX_PULSES' for c in self.engine.transport.calls),1)
+
+class AttachTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.old = FakeTransport('old')
+        self.new = FakeTransport('new')
+        self.engine = Engine(
+            StateStore(Path(directory.name)), discovery=FixedDiscovery([self.old]), protocol_id='protocol_d8'
+        )
+        self.addCleanup(self.engine.stop)
+        self.found = self.engine.connect()
+
+    def test_failed_disconnect_rejects_candidate_and_keeps_tx_suspended(self):
+        self.engine.scheduler.suspend(RuntimeError('tx'))
+        failure = OSError('old')
+
+        def fail_close():
+            self.assertIsNot(self.engine.transport, self.new)
+            self.assertTrue(self.engine.status()['tx']['suspended'])
+            raise failure
+
+        with (
+            patch.object(self.old, 'disconnect', side_effect=fail_close) as close_old,
+            patch.object(self.new, 'disconnect', side_effect=OSError('new')) as close_new,
+            self.assertRaises(OSError) as raised,
+        ):
+            self.engine.attach(self.new)
+        self.assertIs(raised.exception, failure)
+        close_old.assert_called_once_with()
+        close_new.assert_called_once_with()
+        self.assertIsNone(self.engine.transport)
+        self.assertIsNone(self.engine.connection)
+        self.assertFalse(self.engine.status()['connected'])
+        self.assertTrue(self.engine.status()['tx']['suspended'])
+        self.assertEqual(self.engine.status()['tx']['error'], 'tx')
+        with self.assertRaisesRegex(RuntimeError, 'Engine stopped'):
+            self.engine.submit_update(LogicalUpdate(('A',), (1, 2, 3)))
+
+        recovered = FakeTransport('ok')
+        self.engine.attach(recovered)
+        self.assertIs(self.engine.transport, recovered)
+        self.assertFalse(self.engine.status()['tx']['suspended'])
+        self.assertTrue(self.engine.submit_update(LogicalUpdate(('A',), (1, 2, 3))))
+        self.assertTrue(self.engine.scheduler.wait_idle(2))
+        self.assertEqual(self.engine.status()['tx']['transmitted'], 1)
+
+    def test_invalid_candidate_leaves_current_connection_intact(self):
+        self.new.info = {}
+        with self.assertRaises(IdentityError):
+            self.engine.attach(self.new)
+        self.assertTrue(self.new.disconnected)
+        self.assertFalse(self.old.disconnected)
+        self.assertIs(self.engine.transport, self.old)
+        self.assertIs(self.engine.connection, self.found)
+
+    def test_reattach_preserves_current_transport_and_discovery(self):
+        self.engine.attach(self.old)
+        self.assertFalse(self.old.disconnected)
+        self.assertIs(self.engine.connection, self.found)
+        self.old.info = {}
+        with self.assertRaises(IdentityError):
+            self.engine.attach(self.old)
+        self.assertFalse(self.old.disconnected)
+        self.assertIs(self.engine.transport, self.old)
+
+    def test_manual_switch_clears_stale_discovery(self):
+        self.engine.attach(self.new)
+        self.assertTrue(self.old.disconnected)
+        self.assertIs(self.engine.transport, self.new)
+        self.assertFalse(self.new.disconnected)
+        self.assertIsNone(self.engine.connection)
+        self.assertIsNone(self.engine.connect())
 
 class ReconnectTests(unittest.TestCase):
     def test_reconnect_drains_running_and_discards_pending_before_replacing_transport(self):
