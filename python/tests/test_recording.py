@@ -172,6 +172,66 @@ class RecordingTests(unittest.TestCase):
             reads = [args["ack_sequence"] for cmd, args, _ in transport.requests if cmd == "READ_CLIENT_RECORDING"]
             self.assertEqual(reads, [0, 0, 1])
 
+    def test_recovery_checks_durable_prefix_before_ack(self) -> None:
+        def pause(_):
+            raise InterruptedError
+
+        for damage in ("truncated", "header", "record", "extra"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "c.lsr"
+                path.write_bytes(b"old")
+                transport = RecordingTransport()
+                recording = ClientRecording(transport, path, "c")
+                recording.start()
+                with self.assertRaises(InterruptedError):
+                    recording.drain(pause)
+
+                part = recording._temp_path
+                header = valid_header()
+                prefix = header + transport.block
+                self.assertEqual(part.read_bytes(), prefix)
+                damaged = {
+                    "truncated": header,
+                    # A different timestamp still passes structural header validation.
+                    "header": header[:-1] + b"\x01" + transport.block,
+                    "record": prefix[:-1] + b"?",
+                    "extra": prefix + b"?",
+                }[damage]
+                part.write_bytes(damaged)
+                with self.assertRaises(ClientRecordingError):
+                    recording.drain()
+                reads = [args["ack_sequence"] for cmd, args, _ in transport.requests if cmd == "READ_CLIENT_RECORDING"]
+                self.assertEqual(reads, [0])
+                self.assertEqual(recording.ack_sequence, 1)
+                self.assertEqual(part.read_bytes(), damaged)
+                self.assertEqual(path.read_bytes(), b"old")
+
+                part.write_bytes(prefix)
+                self.assertEqual(recording.drain()["records"], 1)
+                self.assertEqual(path.read_bytes(), prefix)
+
+    def test_finalization_rechecks_contents_before_replacing_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "c.lsr"
+            path.write_bytes(b"old")
+            transport = RecordingTransport()
+            recording = ClientRecording(transport, path, "c")
+            recording.start()
+            part = recording._temp_path
+            prefix = valid_header() + transport.block
+
+            def corrupt_on_eos(progress):
+                if progress["eos"]:
+                    part.write_bytes(prefix[:-1] + b"?")
+
+            with self.assertRaises(ClientRecordingError):
+                recording.drain(corrupt_on_eos)
+            self.assertEqual(path.read_bytes(), b"old")
+            self.assertTrue(part.is_file())
+            part.write_bytes(prefix)
+            self.assertEqual(recording.drain()["records"], 1)
+            self.assertEqual(path.read_bytes(), prefix)
+
     def test_stop_during_header_setup_keeps_data_for_drain(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "capture.lsr"
