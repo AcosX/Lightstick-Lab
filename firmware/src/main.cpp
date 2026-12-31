@@ -1270,6 +1270,7 @@ void addRecorderStatus(JsonObject target) {
   target["usb_total_bytes"] = snapshot.usbTotalBytes;
   target["usb_free_bytes"] = snapshot.usbFreeBytes;
   target["recording"] = snapshot.recording;
+  target["stop_pending"] = snapshot.stopPending;
   target["recording_name"] = snapshot.recordingName;
   target["current_file"] = snapshot.currentFile;
   target["segment_index"] = snapshot.segmentIndex;
@@ -2054,6 +2055,8 @@ void handleCommand(const String& line) {
     result["record_size_bytes"] = 16;
     result["header_base64"] = snapshot.clientHeaderBase64;
     result["active"] = snapshot.recording;
+    result["stop_pending"] = snapshot.stopPending;
+    result["last_error"] = snapshot.lastError;
     result["end_of_stream"] = snapshot.clientEndOfStream;
     result["acknowledged_records"] = snapshot.clientAcknowledgedRecords;
     result["pending_records"] = snapshot.clientPendingRecords;
@@ -2064,8 +2067,7 @@ void handleCommand(const String& line) {
     result["dropped_isr_edges"] = snapshot.droppedIsrEdges;
     result["dropped_psram_edges"] = snapshot.droppedPsramEdges;
     result["stop_reason"] = snapshot.stopReason;
-    result["complete_without_known_drops"] = snapshot.clientEndOfStream
-      && snapshot.droppedIsrEdges == 0 && snapshot.droppedPsramEdges == 0;
+    result["complete_without_known_drops"] = snapshot.clientCompleteWithoutKnownDrops();
     JsonObject receive = result["receiver"].to<JsonObject>();
     addReceiverConfig(receive, snapshot.activeReceiverConfig);
     JsonObject recording = result["recording"].to<JsonObject>();
@@ -2381,7 +2383,8 @@ void handleCommand(const String& line) {
     if (!txBusy && radioFound) idleRadio();
     const RecorderSnapshot after = recorder.snapshot();
     JsonDocument result;
-    result["status"] = txBusy ? "abort_requested" : wasRecording ? "recording_stopped" : "idle";
+    result["status"] = txBusy ? "abort_requested" : after.stopPending ? "stop_pending"
+      : !stopError.isEmpty() ? "stop_failed" : wasRecording ? "recording_stopped" : "idle";
     result["recording_target"] = before.recordingTarget;
     if (!pulseStopError.isEmpty()) result["pulse_stop_error"] = pulseStopError;
     if (!stopError.isEmpty()) result["recording_stop_error"] = stopError;
@@ -2725,7 +2728,7 @@ void loop() {
   if (recorder.serviceAutomaticStop(automaticStopError)) {
     if (radioFound && !txBusy) idleRadio();
     JsonDocument event;
-    event["event"] = "RECORDING_STOPPED";
+    event["event"] = automaticStopError.isEmpty() ? "RECORDING_STOPPED" : "RECORDING_STOP_FAILED";
     event["automatic"] = true;
     if (!automaticStopError.isEmpty()) event["error"] = automaticStopError;
     JsonObject storage = event["storage"].to<JsonObject>();
