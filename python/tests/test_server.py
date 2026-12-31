@@ -1,13 +1,18 @@
+import gc
 import socket
 import struct
 import tempfile
+import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
+from unittest.mock import patch
 from lightstick_demo.engine import Engine
-from lightstick_demo.server.manager import ServerManager
+from lightstick_demo.protocol import build_partition_frame
+from lightstick_demo.server.manager import Context, ServerManager
 from lightstick_demo.server.lumaflow import parse_packet as parse_luma
-from lightstick_demo.server.cuepilot import parse_packet as parse_osc
+from lightstick_demo.server.cuepilot import CuePilot, parse_packet as parse_osc
 from lightstick_demo.state import StateStore
 from test_cli_control import FakeTransport
 
@@ -86,6 +91,91 @@ class AdditionalServerTests(unittest.TestCase):
     setUp = ServerTests.setUp
     tearDown = ServerTests.tearDown
     send = ServerTests.send
+
+    def test_short_protocol_keeps_black_stream_and_osc_zones_dark(self):
+        self.engine.select_protocol('protocol_00')
+        black = parse_luma(tlv(bytes(20)))
+        self.assertEqual(self.engine.preview(black).frames, (build_partition_frame(0xFF, 3, state=0),))
+        mixed = parse_luma(tlv(bytes([15, 0]) + bytes(18)))
+        self.assertEqual(self.engine.preview(mixed).frames, (
+            build_partition_frame(1, 0), build_partition_frame(0xFE, 3, state=0),
+        ))
+        zone = parse_osc(osc('P', 0))
+        self.assertEqual(self.engine.preview(zone).frames, (build_partition_frame(0, 0x80, state=0),))
+
+    def test_failed_config_save_discards_osc_before_activation(self):
+        listener = CuePilot()
+        save = self.engine.store.save_unlocked
+
+        def fail_save(state):
+            if state['selected_connector'] != 'cuepilot':
+                return save(state)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.sendto(osc('A', 3), listener.status()['address'])
+            # Wait for a decision on the packet while persistence is still in progress.
+            self.assertTrue(wait_for(
+                lambda: listener.status()['rejected'] or self.engine.status()['tx']['received']
+            ))
+            raise OSError('save failed')
+
+        config = {'host': '127.0.0.1', 'port': 0}
+        with (
+            patch.object(CuePilot, '__deepcopy__', return_value=listener),
+            patch.object(self.engine.store, 'save_unlocked', fail_save),
+            self.assertRaisesRegex(OSError, 'save failed'),
+        ):
+            self.manager.switch('cuepilot', config)
+        self.assertFalse(self.manager.status()['active'])
+        self.assertTrue(self.engine.scheduler.wait_idle(3))
+        self.assertEqual(self.engine.status()['tx']['received'], 0)
+        self.assertEqual(len(self.engine.transport.calls), 0)
+        self.assertEqual(listener.status()['rejected'], 1)
+
+        # A later successful switch must enable only the new instance.
+        self.manager.switch('cuepilot', config)
+        with self.assertRaises(RuntimeError):
+            listener.context.submit_update(parse_osc(osc('A', 3)))
+        self.send(osc('A', 7))
+        self.assertTrue(wait_for(lambda: self.engine.status()['tx']['transmitted'] == 1))
+        self.assertEqual(self.engine.status()['tx']['received'], 1)
+
+    def test_stopped_connector_stays_disabled_after_switch(self):
+        config = {'host': '127.0.0.1', 'port': 0}
+        self.manager.switch('cuepilot', config)
+        old_context = self.manager.connector.context
+        self.manager.switch('lumaflow', config)
+        with self.assertRaises(RuntimeError):
+            old_context.submit_update(parse_osc(osc()))
+        self.assertEqual(self.engine.status()['tx']['received'], 0)
+
+    def test_manager_preserves_thread_start_error(self):
+        failure = RuntimeError('thread creation failed')
+        with patch.object(threading.Thread, 'start', side_effect=failure):
+            with self.assertRaises(RuntimeError) as raised:
+                self.manager.switch('cuepilot', {'host': '127.0.0.1', 'port': 0})
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(self.manager.status()['active'])
+        self.assertEqual(self.manager.status()['error'], str(failure))
+
+    def test_thread_start_failure_releases_socket_immediately(self):
+        listener = CuePilot()
+        context = Context(self.engine.submit_update, self.engine.status, {'host': '127.0.0.1', 'port': 0})
+        failure = RuntimeError('thread creation failed')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            with patch.object(threading.Thread, 'start', side_effect=failure):
+                with self.assertRaises(RuntimeError) as raised:
+                    listener.start(context)
+            self.assertIs(raised.exception, failure)
+            self.assertFalse(listener.status()['active'])
+            self.assertIsNone(listener._thread)
+            self.assertIsNone(listener._socket)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind(listener.status()['address'])
+            listener.stop()
+            gc.collect()
+        self.assertFalse([w for w in caught if issubclass(w.category, ResourceWarning)])
+
     def test_stream_survives_disconnect_and_uncertain_tx_then_attach(self):
         from lightstick_demo.transports import TransportTimeoutError
         for connector, packet in [('cuepilot', osc('A', 3)),
@@ -132,7 +222,6 @@ class AdditionalServerTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda:self.engine.status()['tx']['transmitted']==1))
         self.assertEqual(self.engine.status()['tx']['failed'],0)
     def test_crash_isolated_and_socket_released(self):
-        from lightstick_demo.server.cuepilot import CuePilot
         class Crashing(CuePilot):
             id='crash'
             def parse(self, packet): raise RuntimeError('injected parser crash')

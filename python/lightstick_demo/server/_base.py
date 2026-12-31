@@ -20,24 +20,24 @@ class UdpConnector:
         if not isinstance(config['host'], str) or type(config['port']) is not int or not 0 <= config['port'] <= 65535:
             raise ValueError('Invalid UDP host/port')
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._socket = sock
         try:
             sock.bind((config['host'], config['port']))
             sock.settimeout(.1)
+            self._stop.clear()
+            with self._lock:
+                self._status = {'active': True, 'address': sock.getsockname(), 'received': 0,
+                                'malformed': 0, 'rejected': 0, 'deduplicated': 0, 'error': ''}
+            self._thread = threading.Thread(target=self._run, name=self.id, daemon=True)
+            self._thread.start()
         except Exception:
-            sock.close()
+            self.stop()
             raise
-        self._socket = sock
-        self._stop.clear()
-        with self._lock:
-            self._status = {'active': True, 'address': sock.getsockname(), 'received': 0,
-                            'malformed': 0, 'rejected': 0, 'deduplicated': 0, 'error': ''}
-        self._thread = threading.Thread(target=self._run, name=self.id, daemon=True)
-        self._thread.start()
 
     def stop(self):
         self._stop.set()
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if thread is not None and thread.ident is not None and thread is not threading.current_thread():
             thread.join()
         if self._socket is not None:
             self._socket.close()

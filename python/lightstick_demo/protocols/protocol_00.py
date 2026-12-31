@@ -23,7 +23,10 @@ class Protocol:
         for zone, value in logical.values:
             effect = {'off':0,'solid':1,'slow':2,'medium':3,'fast':4,'fade_in':5,'fade_out':6,'hold':11}[value.effect]
             color = value.palette
-            if color is None:
+            if color is None and value.effect == 'solid' and value.rgb == (0, 0, 0):
+                # The palette has no black entry. Darkness is encoded by the state byte.
+                effect, color = 0, 0
+            elif color is None:
                 color = min(range(16), key=lambda i: sum((value.rgb[c]*17 - int(PALETTE_HEX[i][c*2:c*2+2],16))**2 for c in range(3)))
             if color not in range(16) and color != 0xAA:
                 raise ValueError('Unsupported palette color')

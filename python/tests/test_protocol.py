@@ -2,6 +2,7 @@
 # Copyright (C) 2026 lightstick-control contributors
 import unittest
 
+from lightstick_demo.model import LogicalState, LogicalUpdate, RadioSettings
 from lightstick_demo.protocol import (
     DEFAULT_D8_PHASES,
     DEFAULT_D8_GAP_US,
@@ -26,6 +27,7 @@ from lightstick_demo.protocol import (
     tx_packet_args,
     tx_pulses_args,
 )
+from lightstick_demo.protocols.protocol_00 import PROTOCOL as short_protocol
 
 
 class ProtocolTests(unittest.TestCase):
@@ -44,6 +46,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(hex_bytes(build_c0_frame(range(10))), "C0 01 23 45 67 89 AF")
         self.assertEqual(hex_bytes(build_a6_frame(0x07)), "A6 07 43")
         self.assertEqual(hex_bytes(build_da_frame(0xFF, 0xFF, 0xFF, 1, 0)), "DA FF FF FF 01 00 6E")
+
+    def test_short_black_only_turns_off_implicit_solid_color(self):
+        cases = [
+            ('solid', None, 0, 0),
+            ('solid', 0, 1, 0),
+            ('solid', 0xAA, 1, 0xAA),
+            ('off', None, 0, 0x0D),
+            ('slow', None, 2, 0x0D),
+            ('medium', None, 3, 0x0D),
+            ('fast', None, 4, 0x0D),
+            ('fade_in', None, 5, 0x0D),
+            ('fade_out', None, 6, 0x0D),
+            ('hold', None, 11, 0x0D),
+        ]
+        for effect, palette, state, color in cases:
+            with self.subTest(effect=effect, palette=palette):
+                update = LogicalUpdate(('A',), (0, 0, 0), effect, palette)
+                logical = LogicalState().apply((update,))
+                plan = short_protocol.build_plan(logical, {}, RadioSettings())
+                self.assertEqual(plan.frames, (build_partition_frame(1, 0, state=state, color=color),))
 
     def test_d8_known_frame_and_phase_sequence(self) -> None:
         frame = build_d8_frame(6, 12, 15, 0, 2)
